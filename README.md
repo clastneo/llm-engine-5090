@@ -11,6 +11,10 @@ A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine a
   - **48× Gated DeltaNet (`linear_attention`) layers**: Causal 4-tap depthwise Conv1d + SiLU, high-occupancy **192-CTA warp-level FP32 Gated Delta Rule** decode kernel (saturating all 170 RTX 5090 SMs with zero `__syncthreads()`), register-resident prefill scan, and per-head `RMSNormGated`.
   - **16× Full Gated Attention (`self_attn`) layers**: Zero-centered `(1 + w)` RMSNorm on Q/K, Partial RoPE (`64/256`, `θ = 10,000,000`), Split-K decode & causal prefill fused with `sigmoid(gate)` output gating.
   - **64× Dense NVFP4 SwiGLU MLP**: Low-register-pressure fused `gate_proj + up_proj + SwiGLU` Blackwell PTX kernel (`cvt.rn.f16x2.e2m1x2` + `ld.global.nc.L1::no_allocate.L2::256B`).
+- **Native Built-In Qwen3.8 MTP + N-gram Copy-Decode (100% Lossless Speculative Decoding)**:
+  - Automatically loads the 15 `mtp.*` tensors already inside `nvidia/Qwen3.8-27B-NVFP4`, quantized on-the-fly from BF16 → per-row FP8 E4M3 (`~0.40 GiB`), paired with a dedicated 1-layer Q4 KV cache and an exact **`0.09 ms` GPU-to-GPU GDN recurrent state snapshot/replay rollback** (`~0.16 GiB`).
+  - Combines **N-gram suffix Copy-Decode** (up to `6` draft tokens in `< 1 µs` for code edits / JSON / RAG) with **CUDA-Graphed Native MTP (`K = 4..5`)** and **CUDA-Graphed `B = 2..8` batched verification** (reads the 715 MiB NVFP4 LM head only once per verify step).
+  - Works losslessly for **both greedy (`temp = 0.0`, 100% bit-exact match)** and **stochastic chat sampling (`temp > 0`)**: **`~195–199 tok/s`** at 256K context (**`~295 tok/s`** on code edits)!
 - **256K Native Context on One RTX 5090**:
   - **48 Gated DeltaNet layers** use fixed `O(1)` recurrent state (`~157 MiB` total regardless of context length!).
   - **16 Full Attention layers** (`4` KV heads × `256` head dim) use **Group-32 Asymmetric Q4 KV Cache** (`~5.37 GiB` for full `262,144` tokens).
@@ -128,10 +132,13 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, WSL2 Ubuntu 24.04,
 |---|---:|---|---|---|---|---:|---:|
 | 8K Baseline | 8,192 | Q4 Asym (g32) | GPU | Off | `18.78 + 0.51 = 19.29 GiB` | **80.40 tok/s** (peak `81.06`) | ~1,543 GB/s |
 | 8K Ablated | 8,192 | Q4 Asym (g32) | GPU | Fisher-LDA (`5.25 MiB`) | `18.78 + 0.51 = 19.29 GiB` | **78.62 tok/s** | ~1,509 GB/s |
-| **256K Flagship** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`16.41 + 5.36 = 21.77 GiB`** | **83.14 tok/s** (peak `83.24`) | **~1,595 GB/s** (~89% GDDR7 peak) |
+| **256K Flagship (B=1 Base)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`16.41 + 5.36 = 21.77 GiB`** | **83.14 tok/s** (peak `83.24`) | **~1,595 GB/s** (~89% GDDR7 peak) |
+| **256K Flagship + Native MTP (`temp=0.0`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **195.30 tok/s** (peak `198.00`) | **2.35× lossless speedup** |
+| **256K Chat + Native MTP (`temp=0.7`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **198.61 tok/s** (peak `199.00`) | **Lossless stochastic spec** |
+| **Code Edit (N-gram Copy + MTP)** | **8,192** | **Q4 Asym (g32)** | **GPU** | **Fisher-LDA + MTP FP8** | **`19.18 + 0.85 = 20.03 GiB`** | **295.08 tok/s** (`5.71 tok/step`) | **3.55× lossless speedup** |
 | **256K + Native ViT (Image/Video)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`+1.08 GiB` lazy on demand** | **80.5–82.8 tok/s** | ~6 GiB free on 32 GiB 5090 |
 
-- **Prefill Throughput** (~2,471 tokens, `ctx=8192`, Q4 KV, Fisher-LDA ON): **`~846 tok/s`** (`2,920 ms`).
+- **Prefill Throughput** (4,272 tokens, `chunk=512` + 192-CTA GDN, Q4 KV, Fisher-LDA ON): **`~1,356 tok/s`** (`3,151 ms`, +60% over v1).
 - **Warm Checkpoint Load Time**: **`2.3–3.7 s`** (single `mmap` + H2D transfer into one contiguous GPU arena).
 - **256K Live `nvidia-smi` Headroom**: `~22.6 GiB` engine total (`>8 GiB` free on 32 GiB RTX 5090).
 

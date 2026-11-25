@@ -150,76 +150,69 @@ __global__ void q38_gdn_conv1d_silu_kernel(
 }
 
 // ============================================================================
-// 4. Gated DeltaNet: Register-Resident Recurrent Delta Rule (48 CTAs x 128 threads)
-//    Exact FP32 parity with torch_recurrent_gated_delta_rule!
-//    S layout: [48, 128(k), 128(v)] FP32 -> 100% coalesced across threadIdx.x = vd!
+// 4. High-Occupancy 192-CTA Gated DeltaNet Recurrent Kernel (B >= 1: Decode + Verify + Prefill!)
+//    4 CTAs per head x 32 threads (1 warp, ZERO __syncthreads()!) -> 192 CTAs saturating all 170 SMs!
 // ============================================================================
-__global__ void __launch_bounds__(128)
-q38_gdn_recurrent_kernel(
-    const float* __restrict__ qkv,     // [B, 10240] (post conv1d+silu)
+__global__ void __launch_bounds__(32)
+q38_gdn_recurrent_192cta_kernel(
+    const float* __restrict__ qkv,     // [B, 10240]
     const float* __restrict__ a_proj,  // [B, 48]
     const float* __restrict__ b_proj,  // [B, 48]
-    const float* __restrict__ a_log,   // [48] FP32
-    const float* __restrict__ dt_bias, // [48] FP32
-    float* __restrict__ state,         // [48, 128, 128] FP32
-    float* __restrict__ out,           // [B, 6144] FP32
+    const float* __restrict__ a_log,   // [48]
+    const float* __restrict__ dt_bias, // [48]
+    float* __restrict__ state,         // [48, 128, 128]
+    float* __restrict__ out,           // [B, 6144]
     int B) {
-    int hv = blockIdx.x; // 0..47
-    int hk = hv / GDN_V_PER_K; // 0..15 (repeat_interleave(3))
-    int vd = threadIdx.x; // 0..127
-    int lane = vd & 31;
-    int warp = vd >> 5;
+    int hv = blockIdx.x >> 2;          // 0..47
+    int sub = blockIdx.x & 3;          // 0..3 -> 32 columns per CTA
+    int hk = hv / GDN_V_PER_K;
+    int lane = threadIdx.x;            // 0..31
+    int vd = sub * 32 + lane;
 
-    float* S_base = state + (size_t)hv * (GDN_HEAD_DIM * GDN_HEAD_DIM);
+    float* S_base = state + (size_t)hv * (GDN_HEAD_DIM * GDN_HEAD_DIM) + vd;
     float s_col[GDN_HEAD_DIM];
-    #pragma unroll 4
+    #pragma unroll 8
     for (int k = 0; k < GDN_HEAD_DIM; ++k) {
-        s_col[k] = S_base[k * GDN_HEAD_DIM + vd];
+        s_col[k] = S_base[k * GDN_HEAD_DIM];
     }
 
-    const float neg_exp_a = -expf(a_log[hv]);
-    const float dt_b = dt_bias[hv];
+    const float neg_exp_a = -expf(__ldg(a_log + hv));
+    const float dt_b = __ldg(dt_bias + hv);
 
     __shared__ float sm_q[GDN_HEAD_DIM];
     __shared__ float sm_k[GDN_HEAD_DIM];
-    __shared__ float sm_qsq[4];
-    __shared__ float sm_ksq[4];
-    __shared__ float s_inv_q;
-    __shared__ float s_inv_k;
 
     for (int t = 0; t < B; ++t) {
         const float* row = qkv + (size_t)t * GDN_CONV_DIM;
-        float qr = row[hk * GDN_HEAD_DIM + vd];
-        float kr = row[GDN_KEY_DIM + hk * GDN_HEAD_DIM + vd];
-        float vt = row[2 * GDN_KEY_DIM + hv * GDN_HEAD_DIM + vd];
-
-        float qsq = warp_sum(qr * qr);
-        float ksq = warp_sum(kr * kr);
-        if (lane == 0) {
-            sm_qsq[warp] = qsq;
-            sm_ksq[warp] = ksq;
+        const float* qp = row + hk * GDN_HEAD_DIM;
+        const float* kp = row + GDN_KEY_DIM + hk * GDN_HEAD_DIM;
+        float q4[4], k4[4];
+        float qsq = 0.0f, ksq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d = i * 32 + lane;
+            q4[i] = __ldg(qp + d);
+            k4[i] = __ldg(kp + d);
+            qsq = fmaf(q4[i], q4[i], qsq);
+            ksq = fmaf(k4[i], k4[i], ksq);
         }
-        __syncthreads();
-        if (warp == 0) {
-            float tq = warp_sum((lane < 4) ? sm_qsq[lane] : 0.0f);
-            float tk = warp_sum((lane < 4) ? sm_ksq[lane] : 0.0f);
-            if (lane == 0) {
-                s_inv_q = rsqrtf(tq + 1e-6f) * GDN_INV_SQRT_K;
-                s_inv_k = rsqrtf(tk + 1e-6f);
-            }
+        float inv_q = rsqrtf(warp_sum(qsq) + 1e-6f) * GDN_INV_SQRT_K;
+        float inv_k = rsqrtf(warp_sum(ksq) + 1e-6f);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d = i * 32 + lane;
+            sm_q[d] = q4[i] * inv_q;
+            sm_k[d] = k4[i] * inv_k;
         }
-        __syncthreads();
+        __syncwarp();
 
-        sm_q[vd] = qr * s_inv_q;
-        sm_k[vd] = kr * s_inv_k;
-        __syncthreads();
-
-        float g = neg_exp_a * softplus_f32(a_proj[(size_t)t * GDN_NUM_V_HEADS + hv] + dt_b);
+        float g = neg_exp_a * softplus_f32(__ldg(a_proj + (size_t)t * GDN_NUM_V_HEADS + hv) + dt_b);
         float decay = expf(g);
-        float beta = sigmoid_f32(b_proj[(size_t)t * GDN_NUM_V_HEADS + hv]);
+        float beta = sigmoid_f32(__ldg(b_proj + (size_t)t * GDN_NUM_V_HEADS + hv));
+        float vt = __ldg(row + 2 * GDN_KEY_DIM + hv * GDN_HEAD_DIM + vd);
 
         float kv_mem = 0.0f;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int k = 0; k < GDN_HEAD_DIM; ++k) {
             float sv = s_col[k] * decay;
             s_col[k] = sv;
@@ -227,89 +220,20 @@ q38_gdn_recurrent_kernel(
         }
         float delta = (vt - kv_mem) * beta;
         float ov = 0.0f;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int k = 0; k < GDN_HEAD_DIM; ++k) {
             float sv = fmaf(sm_k[k], delta, s_col[k]);
             s_col[k] = sv;
             ov = fmaf(sv, sm_q[k], ov);
         }
         out[(size_t)t * GDN_VAL_DIM + hv * GDN_HEAD_DIM + vd] = ov;
-        __syncthreads();
+        __syncwarp();
     }
 
-    #pragma unroll 4
-    for (int k = 0; k < GDN_HEAD_DIM; ++k) {
-        S_base[k * GDN_HEAD_DIM + vd] = s_col[k];
-    }
-}
-
-// ============================================================================
-// 4b. High-Occupancy 192-CTA B=1 Gated DeltaNet Recurrent Decode Kernel!
-//     4 CTAs per head x 32 threads (1 warp, ZERO __syncthreads()!) -> 192 CTAs saturating all 170 SMs!
-// ============================================================================
-__global__ void __launch_bounds__(32)
-q38_gdn_recurrent_b1_192cta_kernel(
-    const float* __restrict__ qkv,     // [10240]
-    const float* __restrict__ a_proj,  // [48]
-    const float* __restrict__ b_proj,  // [48]
-    const float* __restrict__ a_log,   // [48]
-    const float* __restrict__ dt_bias, // [48]
-    float* __restrict__ state,         // [48, 128, 128]
-    float* __restrict__ out) {         // [6144]
-    int hv = blockIdx.x >> 2;          // 0..47
-    int sub = blockIdx.x & 3;          // 0..3 -> 32 columns per CTA
-    int hk = hv / GDN_V_PER_K;
-    int lane = threadIdx.x;            // 0..31
-    int vd = sub * 32 + lane;
-
-    // 1. Warp-only L2 norm of q[hk, 0..127] and k[hk, 0..127] (4 elements/lane, 0 __syncthreads()!)
-    __shared__ float sm_q[GDN_HEAD_DIM];
-    __shared__ float sm_k[GDN_HEAD_DIM];
-    const float* qp = qkv + hk * GDN_HEAD_DIM;
-    const float* kp = qkv + GDN_KEY_DIM + hk * GDN_HEAD_DIM;
-    float q4[4], k4[4];
-    float qsq = 0.0f, ksq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int d = i * 32 + lane;
-        q4[i] = __ldg(qp + d);
-        k4[i] = __ldg(kp + d);
-        qsq = fmaf(q4[i], q4[i], qsq);
-        ksq = fmaf(k4[i], k4[i], ksq);
-    }
-    float inv_q = rsqrtf(warp_sum(qsq) + 1e-6f) * GDN_INV_SQRT_K;
-    float inv_k = rsqrtf(warp_sum(ksq) + 1e-6f);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int d = i * 32 + lane;
-        sm_q[d] = q4[i] * inv_q;
-        sm_k[d] = k4[i] * inv_k;
-    }
-    __syncwarp();
-
-    float g = -expf(__ldg(a_log + hv)) * softplus_f32(__ldg(a_proj + hv) + __ldg(dt_bias + hv));
-    float decay = expf(g);
-    float beta = sigmoid_f32(__ldg(b_proj + hv));
-    float vt = __ldg(qkv + 2 * GDN_KEY_DIM + hv * GDN_HEAD_DIM + vd);
-
-    float* S_base = state + (size_t)hv * (GDN_HEAD_DIM * GDN_HEAD_DIM) + vd;
-    float s_col[GDN_HEAD_DIM];
-    float kv_mem = 0.0f;
     #pragma unroll 8
     for (int k = 0; k < GDN_HEAD_DIM; ++k) {
-        float sv = S_base[k * GDN_HEAD_DIM] * decay;
-        s_col[k] = sv;
-        kv_mem = fmaf(sv, sm_k[k], kv_mem);
+        S_base[k * GDN_HEAD_DIM] = s_col[k];
     }
-    float delta = (vt - kv_mem) * beta;
-    float ov = 0.0f;
-    #pragma unroll 8
-    for (int k = 0; k < GDN_HEAD_DIM; ++k) {
-        float sv = fmaf(sm_k[k], delta, s_col[k]);
-        S_base[k * GDN_HEAD_DIM] = sv;
-        ov = fmaf(sv, sm_q[k], ov);
-    }
-    out[hv * GDN_HEAD_DIM + vd] = ov;
 }
 
 // ============================================================================
@@ -1094,6 +1018,144 @@ q38_lm_head_stage1_kernel(
     }
 }
 
+// ============================================================================
+// 11b. Batched NVFP4 LM Head Stage 1 (B = 2..8): reads 715 MB LM head ONLY ONCE!
+// ============================================================================
+template <int B_CONST, bool WRITE_LOGITS>
+__global__ void __launch_bounds__(256)
+q38_lm_head_nvfp4_batched_kernel(
+    const void* __restrict__ w_data,
+    const uint8_t* __restrict__ w_scales,
+    float global_scale,
+    const __half* __restrict__ x_h,   // [B_CONST, 5120]
+    float* __restrict__ out_logits,   // optional [B_CONST, VOCAB_SIZE]
+    float* __restrict__ scratch_val,  // [B_CONST, LM_HEAD_BLOCKS]
+    int32_t* __restrict__ scratch_idx,// [B_CONST, LM_HEAD_BLOCKS]
+    int vocab_n) {
+    int bid = blockIdx.x;
+    int warp = threadIdx.x >> 5; // 0..7
+    int lane = threadIdx.x & 31;
+    int global_warp = bid * 8 + warp;
+    int stride = gridDim.x * 8;
+
+    float best_v[B_CONST];
+    int best_i[B_CONST];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) { best_v[b] = -1e30f; best_i[b] = 0; }
+
+    for (int row = global_warp; row < vocab_n; row += stride) {
+        const uint2* w_row = reinterpret_cast<const uint2*>(
+            static_cast<const uint8_t*>(w_data) + (size_t)row * (HIDDEN / 2));
+        const uint8_t* s_row = w_scales + (size_t)row * (HIDDEN / 16);
+
+        float acc[B_CONST];
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) acc[b] = 0.0f;
+
+        __half2 wh0, wh1, wh2, wh3;
+        for (int blk = lane; blk < HIDDEN / 16; blk += 32) {
+            uint2 w8 = ld_stream_u2(w_row + blk);
+            float sc = cvt_e4m3_to_float(ld_scale_u8(s_row + blk));
+            #pragma unroll
+            for (int b = 0; b < B_CONST; ++b) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (size_t)b * HIDDEN + (blk << 4));
+                uint4 xv0 = __ldg(x4), xv1 = __ldg(x4 + 1);
+                const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+                const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+                cvt_e2m1x8_to_half2x4(w8.x, wh0, wh1, wh2, wh3);
+                __half2 p0 = __hmul2(wh0, xb0[0]), p1 = __hmul2(wh1, xb0[1]);
+                p0 = __hfma2(wh2, xb0[2], p0); p1 = __hfma2(wh3, xb0[3], p1);
+                cvt_e2m1x8_to_half2x4(w8.y, wh0, wh1, wh2, wh3);
+                p0 = __hfma2(wh0, xb1[0], p0); p1 = __hfma2(wh1, xb1[1], p1);
+                p0 = __hfma2(wh2, xb1[2], p0); p1 = __hfma2(wh3, xb1[3], p1);
+                float2 pf = __half22float2(__hadd2(p0, p1));
+                acc[b] = fmaf(pf.x + pf.y, sc, acc[b]);
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            float v = warp_sum(acc[b]) * global_scale;
+            if (lane == 0) {
+                if constexpr (WRITE_LOGITS) {
+                    out_logits[(size_t)b * vocab_n + row] = v;
+                }
+                if (v > best_v[b]) { best_v[b] = v; best_i[b] = row; }
+            }
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        if (lane == 0) { sm_v[warp] = best_v[b]; sm_i[warp] = best_i[b]; }
+        __syncthreads();
+        if (warp == 0 && lane == 0) {
+            float bv = sm_v[0];
+            int32_t bi = sm_i[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > bv) { bv = sm_v[w]; bi = sm_i[w]; }
+            }
+            scratch_val[(size_t)b * LM_HEAD_BLOCKS + bid] = bv;
+            scratch_idx[(size_t)b * LM_HEAD_BLOCKS + bid] = bi;
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// 11c. MTP Fusion Kernel: concat([zc_rmsnorm(embed, w_emb), zc_rmsnorm(hidden, w_hid)]) -> FP16 [B, 10240]
+//      Grid: dim3(2, B) (blockIdx.x=0 -> embed -> out[0..5119], blockIdx.x=1 -> hidden -> out[5120..10239])
+// ============================================================================
+__global__ void __launch_bounds__(256)
+q38_mtp_prep_fc_f16_kernel(
+    const float* __restrict__ emb_f32,     // [B, 5120]
+    const float* __restrict__ hid_f32,     // [B, 5120]
+    const __nv_bfloat16* __restrict__ w_emb,
+    const __nv_bfloat16* __restrict__ w_hid,
+    __half* __restrict__ out_h) {          // [B, 10240]
+    int half_id = blockIdx.x; // 0 = emb, 1 = hid
+    int b = blockIdx.y;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    const float* xb = (half_id == 0 ? emb_f32 : hid_f32) + (size_t)b * HIDDEN;
+    const __nv_bfloat16* w = (half_id == 0 ? w_emb : w_hid);
+    __half* oh = out_h + (size_t)b * (2 * HIDDEN) + (size_t)half_id * HIDDEN;
+
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = tid; i < HIDDEN / 4; i += 256) {
+        float4 v = *reinterpret_cast<const float4*>(xb + i * 4);
+        sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+    }
+    sq = warp_sum(sq);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = sq;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (warp == 0) {
+        float tot = warp_sum((lane < 8) ? sm[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot * (1.0f / (float)HIDDEN) + RMS_EPS);
+    }
+    __syncthreads();
+    float ir = inv_rms;
+
+    #pragma unroll
+    for (int i = tid; i < HIDDEN / 4; i += 256) {
+        int c = i * 4;
+        float4 v = *reinterpret_cast<const float4*>(xb + c);
+        float y0 = v.x * ir * (1.0f + __bfloat162float(w[c + 0]));
+        float y1 = v.y * ir * (1.0f + __bfloat162float(w[c + 1]));
+        float y2 = v.z * ir * (1.0f + __bfloat162float(w[c + 2]));
+        float y3 = v.w * ir * (1.0f + __bfloat162float(w[c + 3]));
+        *reinterpret_cast<__half2*>(oh + c) = __floats2half2_rn(y0, y1);
+        *reinterpret_cast<__half2*>(oh + c + 2) = __floats2half2_rn(y2, y3);
+    }
+}
+
 __device__ __forceinline__ float rng_u01(uint64_t seed, int pos, int b) {
     uint64_t z = seed ^ ((uint64_t)(uint32_t)(pos + b) * 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -1376,13 +1438,20 @@ void qwen38_gdn_recurrent(
     const float* a_log, const float* dt_bias, float* state, float* out,
     int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    if (B == 1) {
-        llm5090::q38_gdn_recurrent_b1_192cta_kernel<<<llm5090::GDN_NUM_V_HEADS * 4, 32, 0, s>>>(
-            qkv, a_proj, b_proj, a_log, dt_bias, state, out);
-        return;
-    }
-    llm5090::q38_gdn_recurrent_kernel<<<llm5090::GDN_NUM_V_HEADS, 128, 0, s>>>(
+    llm5090::q38_gdn_recurrent_192cta_kernel<<<llm5090::GDN_NUM_V_HEADS * 4, 32, 0, s>>>(
         qkv, a_proj, b_proj, a_log, dt_bias, state, out, B);
+}
+
+void qwen38_mtp_prep_fc_f16(
+    const float* emb_f32, const float* hid_f32,
+    const void* w_emb, const void* w_hid, void* out_h,
+    int32_t B, void* stream) {
+    dim3 grid(2, B);
+    llm5090::q38_mtp_prep_fc_f16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        emb_f32, hid_f32,
+        static_cast<const __nv_bfloat16*>(w_emb),
+        static_cast<const __nv_bfloat16*>(w_hid),
+        static_cast<__half*>(out_h));
 }
 
 void qwen38_gdn_norm_gate_f16(
@@ -1502,10 +1571,38 @@ void qwen38_lm_head_sample(
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     dim3 g1(llm5090::LM_HEAD_BLOCKS, B);
     if (unembed->kind == llm5090::WeightKind::NVFP4) {
-        llm5090::launch_pdl(
-            llm5090::q38_lm_head_stage1_kernel<2>, g1, 256, s,
-            unembed->data, unembed->scales, (const float*)nullptr, unembed->global_scale,
-            static_cast<const __half*>(x_h), out_logits, scratch_val, scratch_idx, sample_cfg, unembed->rows, B);
+        if (B >= 2 && B <= 8) {
+            const uint8_t* wd = static_cast<const uint8_t*>(unembed->data);
+            const __half* xh = static_cast<const __half*>(x_h);
+            if (out_logits == nullptr) {
+                switch (B) {
+                    case 2: llm5090::q38_lm_head_nvfp4_batched_kernel<2, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 3: llm5090::q38_lm_head_nvfp4_batched_kernel<3, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 4: llm5090::q38_lm_head_nvfp4_batched_kernel<4, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 5: llm5090::q38_lm_head_nvfp4_batched_kernel<5, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 6: llm5090::q38_lm_head_nvfp4_batched_kernel<6, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 7: llm5090::q38_lm_head_nvfp4_batched_kernel<7, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    case 8: llm5090::q38_lm_head_nvfp4_batched_kernel<8, false><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, nullptr, scratch_val, scratch_idx, unembed->rows); break;
+                    default: break;
+                }
+            } else {
+                switch (B) {
+                    case 2: llm5090::q38_lm_head_nvfp4_batched_kernel<2, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 3: llm5090::q38_lm_head_nvfp4_batched_kernel<3, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 4: llm5090::q38_lm_head_nvfp4_batched_kernel<4, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 5: llm5090::q38_lm_head_nvfp4_batched_kernel<5, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 6: llm5090::q38_lm_head_nvfp4_batched_kernel<6, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 7: llm5090::q38_lm_head_nvfp4_batched_kernel<7, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    case 8: llm5090::q38_lm_head_nvfp4_batched_kernel<8, true><<<llm5090::LM_HEAD_BLOCKS, 256, 0, s>>>(wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows); break;
+                    default: break;
+                }
+            }
+        } else {
+            llm5090::launch_pdl(
+                llm5090::q38_lm_head_stage1_kernel<2>, g1, 256, s,
+                unembed->data, unembed->scales, (const float*)nullptr, unembed->global_scale,
+                static_cast<const __half*>(x_h), out_logits, scratch_val, scratch_idx, sample_cfg, unembed->rows, B);
+        }
     } else if (unembed->kind == llm5090::WeightKind::FP8) {
         llm5090::q38_lm_head_stage1_kernel<1><<<g1, 256, 0, s>>>(
             unembed->data, nullptr, unembed->row_scales, 1.0f,

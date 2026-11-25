@@ -142,10 +142,11 @@ linear_fp8_h_kernel(
 }
 
 // ============================================================================
-// Low-Register-Pressure Fused B=1 NVFP4 Gate+Up+SwiGLU -> FP16 (48 warps/SM!)
+// Low-Register-Pressure Fused B=1..8 NVFP4 Gate+Up+SwiGLU -> FP16 (48 warps/SM!)
 // ============================================================================
+template <int B_CONST>
 __global__ void __launch_bounds__(128)
-fused_nvfp4_gate_up_swiglu_b1_kernel(
+fused_nvfp4_gate_up_swiglu_kernel(
     const uint8_t* __restrict__ wg_data,
     const uint8_t* __restrict__ wg_scales,
     float wg_gscale,
@@ -166,50 +167,95 @@ fused_nvfp4_gate_up_swiglu_b1_kernel(
     const uint8_t* us_row = wu_scales + (size_t)row * (K >> 4);
     int n_blocks16 = K >> 4;
 
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
+    float acc_g[B_CONST];
+    float acc_u[B_CONST];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) { acc_g[b] = 0.0f; acc_u[b] = 0.0f; }
 
     for (int blk = lane; blk < n_blocks16; blk += 32) {
-        const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (blk << 4));
-        uint4 xv0 = __ldg(x4);
-        uint4 xv1 = __ldg(x4 + 1);
-        const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
-        const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+        uint2 gw8 = ld_stream_u2(g_row + blk);
+        float gsc = cvt_e4m3_to_float(ld_scale_u8(gs_row + blk));
+        uint2 uw8 = ld_stream_u2(u_row + blk);
+        float usc = cvt_e4m3_to_float(ld_scale_u8(us_row + blk));
         __half2 wh0, wh1, wh2, wh3;
 
-        // Gate 16 weights (reuses wh0..wh3)
-        {
-            uint2 w8 = ld_stream_u2(g_row + blk);
-            float sc = cvt_e4m3_to_float(ld_scale_u8(gs_row + blk));
-            cvt_e2m1x8_to_half2x4(w8.x, wh0, wh1, wh2, wh3);
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (size_t)b * K + (blk << 4));
+            uint4 xv0 = __ldg(x4);
+            uint4 xv1 = __ldg(x4 + 1);
+            const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+
+            cvt_e2m1x8_to_half2x4(gw8.x, wh0, wh1, wh2, wh3);
             __half2 p0 = __hmul2(wh0, xb0[0]), p1 = __hmul2(wh1, xb0[1]);
             p0 = __hfma2(wh2, xb0[2], p0); p1 = __hfma2(wh3, xb0[3], p1);
-            cvt_e2m1x8_to_half2x4(w8.y, wh0, wh1, wh2, wh3);
+            cvt_e2m1x8_to_half2x4(gw8.y, wh0, wh1, wh2, wh3);
             p0 = __hfma2(wh0, xb1[0], p0); p1 = __hfma2(wh1, xb1[1], p1);
             p0 = __hfma2(wh2, xb1[2], p0); p1 = __hfma2(wh3, xb1[3], p1);
             float2 pf = __half22float2(__hadd2(p0, p1));
-            acc_g = fmaf(pf.x + pf.y, sc, acc_g);
-        }
-        // Up 16 weights (reuses xb0, xb1, wh0..wh3!)
-        {
-            uint2 w8 = ld_stream_u2(u_row + blk);
-            float sc = cvt_e4m3_to_float(ld_scale_u8(us_row + blk));
-            cvt_e2m1x8_to_half2x4(w8.x, wh0, wh1, wh2, wh3);
-            __half2 p0 = __hmul2(wh0, xb0[0]), p1 = __hmul2(wh1, xb0[1]);
-            p0 = __hfma2(wh2, xb0[2], p0); p1 = __hfma2(wh3, xb0[3], p1);
-            cvt_e2m1x8_to_half2x4(w8.y, wh0, wh1, wh2, wh3);
-            p0 = __hfma2(wh0, xb1[0], p0); p1 = __hfma2(wh1, xb1[1], p1);
-            p0 = __hfma2(wh2, xb1[2], p0); p1 = __hfma2(wh3, xb1[3], p1);
-            float2 pf = __half22float2(__hadd2(p0, p1));
-            acc_u = fmaf(pf.x + pf.y, sc, acc_u);
+            acc_g[b] = fmaf(pf.x + pf.y, gsc, acc_g[b]);
+
+            cvt_e2m1x8_to_half2x4(uw8.x, wh0, wh1, wh2, wh3);
+            __half2 q0 = __hmul2(wh0, xb0[0]), q1 = __hmul2(wh1, xb0[1]);
+            q0 = __hfma2(wh2, xb0[2], q0); q1 = __hfma2(wh3, xb0[3], q1);
+            cvt_e2m1x8_to_half2x4(uw8.y, wh0, wh1, wh2, wh3);
+            q0 = __hfma2(wh0, xb1[0], q0); q1 = __hfma2(wh1, xb1[1], q1);
+            q0 = __hfma2(wh2, xb1[2], q0); q1 = __hfma2(wh3, xb1[3], q1);
+            float2 qf = __half22float2(__hadd2(q0, q1));
+            acc_u[b] = fmaf(qf.x + qf.y, usc, acc_u[b]);
         }
     }
 
-    float g = warp_sum(acc_g) * wg_gscale;
-    float u = warp_sum(acc_u) * wu_gscale;
-    if (lane == 0) {
-        float sg = g / (1.0f + expf(-g));
-        out_h[row] = __float2half(sg * u);
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        float g = warp_sum(acc_g[b]) * wg_gscale;
+        float u = warp_sum(acc_u[b]) * wu_gscale;
+        if (lane == 0) {
+            float sg = g / (1.0f + expf(-g));
+            out_h[(size_t)b * N + row] = __float2half(sg * u);
+        }
+    }
+}
+
+// Per-row BF16 -> FP8 E4M3 weight quantizer (used at load time for MTP head: 2x smaller & 2x faster!)
+__global__ void __launch_bounds__(256)
+bf16_to_fp8_rowwise_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ row_scales,
+    int rows,
+    int cols) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    const __nv_bfloat16* sr = src + (size_t)r * cols;
+    uint8_t* dr = dst_fp8 + (size_t)r * cols;
+
+    float mx = 0.0f;
+    for (int c = tid; c < cols; c += 256) {
+        mx = fmaxf(mx, fabsf(__bfloat162float(sr[c])));
+    }
+    mx = warp_max(mx);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float m = warp_max((lane < 8) ? sm[lane] : 0.0f);
+        if (lane == 0) {
+            float sc = fmaxf(m / 448.0f, 1e-8f);
+            row_scales[r] = sc;
+            s_inv = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int c = tid; c < cols; c += 256) {
+        __nv_fp8_e4m3 q(__bfloat162float(sr[c]) * inv);
+        dr[c] = q.__x;
     }
 }
 
@@ -445,6 +491,13 @@ int32_t le5090_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, v
 int32_t le5090_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
     return (int32_t)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream));
 }
+int32_t le5090_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    return (int32_t)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+}
+void qwen38_bf16_to_fp8_rowwise(const void* src_bf16, void* dst_fp8, float* row_scales, int32_t rows, int32_t cols) {
+    llm5090::bf16_to_fp8_rowwise_kernel<<<rows, 256>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16), static_cast<uint8_t*>(dst_fp8), row_scales, rows, cols);
+}
 int32_t le5090_cuda_memset_async(void* dst, int32_t val, size_t bytes, void* stream) {
     return (int32_t)cudaMemsetAsync(dst, val, bytes, static_cast<cudaStream_t>(stream));
 }
@@ -556,11 +609,37 @@ void le5090_launch_fused_gate_up_swiglu_b1(
     void* stream) {
     int grid = (w_gate->rows + 3) / 4;
     llm5090::launch_pdl(
-        llm5090::fused_nvfp4_gate_up_swiglu_b1_kernel,
+        llm5090::fused_nvfp4_gate_up_swiglu_kernel<1>,
         dim3(grid), 128, static_cast<cudaStream_t>(stream),
         static_cast<const uint8_t*>(w_gate->data), w_gate->scales, w_gate->global_scale,
         static_cast<const uint8_t*>(w_up->data), w_up->scales, w_up->global_scale,
         static_cast<const __half*>(x_h), static_cast<__half*>(out_h), w_gate->rows, w_gate->cols);
+}
+
+void le5090_launch_fused_gate_up_swiglu(
+    const llm5090::LinearWeight* w_gate,
+    const llm5090::LinearWeight* w_up,
+    const void* x_h,
+    void* out_h,
+    int32_t B,
+    void* stream) {
+    int grid = (w_gate->rows + 3) / 4;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const uint8_t* gd = static_cast<const uint8_t*>(w_gate->data);
+    const uint8_t* ud = static_cast<const uint8_t*>(w_up->data);
+    const __half* xh = static_cast<const __half*>(x_h);
+    __half* oh = static_cast<__half*>(out_h);
+    switch (B) {
+        case 1: llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_kernel<1>, dim3(grid), 128, s, gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 2: llm5090::fused_nvfp4_gate_up_swiglu_kernel<2><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 3: llm5090::fused_nvfp4_gate_up_swiglu_kernel<3><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 4: llm5090::fused_nvfp4_gate_up_swiglu_kernel<4><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 5: llm5090::fused_nvfp4_gate_up_swiglu_kernel<5><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 6: llm5090::fused_nvfp4_gate_up_swiglu_kernel<6><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 7: llm5090::fused_nvfp4_gate_up_swiglu_kernel<7><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        case 8: llm5090::fused_nvfp4_gate_up_swiglu_kernel<8><<<grid, 128, 0, s>>>(gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols); break;
+        default: break;
+    }
 }
 
 void le5090_launch_fused_gdn_in_proj_b1(

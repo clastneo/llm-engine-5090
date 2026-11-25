@@ -28,6 +28,8 @@ pub extern "c" fn le5090_cuda_memcpy_h2d(dst: *anyopaque, src: *const anyopaque,
 pub extern "c" fn le5090_cuda_memcpy_d2h(dst: *anyopaque, src: *const anyopaque, bytes: usize) i32;
 pub extern "c" fn le5090_cuda_memcpy_h2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_memcpy_d2h_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn qwen38_bf16_to_fp8_rowwise(src_bf16: *const anyopaque, dst_fp8: *anyopaque, row_scales: [*]f32, rows: i32, cols: i32) void;
 pub extern "c" fn le5090_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_device_sync() i32;
 pub extern "c" fn le5090_cuda_stream_create(out_stream: *?*anyopaque) i32;
@@ -59,6 +61,23 @@ pub extern "c" fn le5090_launch_fused_gate_up_swiglu_b1(
     w_up: *const CLinearWeight,
     x_h: *const anyopaque,
     out_h: *anyopaque,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn le5090_launch_fused_gate_up_swiglu(
+    w_gate: *const CLinearWeight,
+    w_up: *const CLinearWeight,
+    x_h: *const anyopaque,
+    out_h: *anyopaque,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn qwen38_mtp_prep_fc_f16(
+    emb_f32: [*]const f32,
+    hid_f32: [*]const f32,
+    w_emb: *const anyopaque,
+    w_hid: *const anyopaque,
+    out_h: *anyopaque,
+    batch_size: i32,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn le5090_launch_fused_gdn_in_proj_b1(

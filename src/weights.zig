@@ -87,6 +87,26 @@ pub const Qwen38AblationWeights = struct {
     mlp_nonzero: [layer_count]bool = @splat(false),
 };
 
+pub const Qwen38MtpWeights = struct {
+    has_mtp: bool = false,
+    pre_fc_norm_emb: ?*anyopaque = null, // BF16 [5120] zero-centered
+    pre_fc_norm_hid: ?*anyopaque = null, // BF16 [5120] zero-centered
+    norm: ?*anyopaque = null, // BF16 [5120] zero-centered
+    fc: cuda.CLinearWeight = .{}, // FP8 [5120, 10240] (quantized from BF16 at load time)
+
+    input_norm: ?*anyopaque = null, // BF16 [5120]
+    post_norm: ?*anyopaque = null, // BF16 [5120]
+    q_norm: ?*anyopaque = null, // BF16 [256]
+    k_norm: ?*anyopaque = null, // BF16 [256]
+    q_proj: cuda.CLinearWeight = .{}, // FP8 [12288, 5120]
+    k_proj: cuda.CLinearWeight = .{}, // FP8 [1024, 5120]
+    v_proj: cuda.CLinearWeight = .{}, // FP8 [1024, 5120]
+    o_proj: cuda.CLinearWeight = .{}, // FP8 [5120, 6144]
+    gate_proj: cuda.CLinearWeight = .{}, // FP8 [17408, 5120]
+    up_proj: cuda.CLinearWeight = .{}, // FP8 [17408, 5120]
+    down_proj: cuda.CLinearWeight = .{}, // FP8 [5120, 17408]
+};
+
 pub const Qwen38Weights = struct {
     arena: arena_mod.GpuArena = .{},
     pinned_host_embed: ?*anyopaque = null,
@@ -96,6 +116,7 @@ pub const Qwen38Weights = struct {
     lm_head: cuda.CLinearWeight = .{}, // NVFP4 [248320, 5120]
 
     layers: [layer_count]Qwen38LayerWeights = @splat(.{}),
+    mtp: Qwen38MtpWeights = .{},
     ablation: Qwen38AblationWeights = .{},
 
     pub fn deinit(self: *Qwen38Weights) void {
@@ -142,16 +163,18 @@ pub const Qwen38Weights = struct {
         }
         defer if (has_ablation) sf_abl.close();
 
-        // Check if lm_head is NVFP4 or BF16
+        // Check if lm_head is NVFP4 or BF16 and whether native MTP head exists
         const lm_is_nvfp4: bool = sf.find("lm_head.weight_scale") != null;
+        const has_mtp: bool = sf.find("mtp.fc.weight") != null;
 
         // --- PASS 1: Exact 256-byte-aligned VRAM Arena Accounting ---
-        const total_vram: u64 = compute_total_vram_bytes(embed_on_host, lm_is_nvfp4, has_ablation, has_ablation_detectors);
+        const total_vram: u64 = compute_total_vram_bytes(embed_on_host, lm_is_nvfp4, has_mtp, has_ablation, has_ablation_detectors);
         self.arena = arena_mod.GpuArena.init(total_vram);
 
-        // Temporary staging buffer on GPU for small BF16 -> F32 conversions (max 10240*4*2 = 80 KB)
+        // Temporary staging buffer on GPU for small BF16 -> F32 or MTP BF16 -> FP8 conversions
+        const tmp_bytes: usize = if (has_mtp) @as(usize, intermediate_dim) * hidden_dim * 2 else (1024 * 1024);
         var d_tmp_opt: ?*anyopaque = null;
-        sys.check_cuda(cuda.le5090_cuda_malloc(&d_tmp_opt, 1024 * 1024));
+        sys.check_cuda(cuda.le5090_cuda_malloc(&d_tmp_opt, tmp_bytes));
         const d_tmp: *anyopaque = d_tmp_opt.?;
         defer sys.check_cuda(cuda.le5090_cuda_free(d_tmp));
 
@@ -261,6 +284,26 @@ pub const Qwen38Weights = struct {
         sys.check(full_idx == full_layer_count);
         sys.check(gdn_idx == gdn_layer_count);
 
+        if (has_mtp) {
+            self.mtp.has_mtp = true;
+            self.mtp.pre_fc_norm_emb = alloc_upload_raw(&self.arena, sf.require("mtp.pre_fc_norm_embedding.weight"), hidden_dim * 2);
+            self.mtp.pre_fc_norm_hid = alloc_upload_raw(&self.arena, sf.require("mtp.pre_fc_norm_hidden.weight"), hidden_dim * 2);
+            self.mtp.norm = alloc_upload_raw(&self.arena, sf.require("mtp.norm.weight"), hidden_dim * 2);
+            self.mtp.input_norm = alloc_upload_raw(&self.arena, sf.require("mtp.layers.0.input_layernorm.weight"), hidden_dim * 2);
+            self.mtp.post_norm = alloc_upload_raw(&self.arena, sf.require("mtp.layers.0.post_attention_layernorm.weight"), hidden_dim * 2);
+            self.mtp.q_norm = alloc_upload_raw(&self.arena, sf.require("mtp.layers.0.self_attn.q_norm.weight"), head_dim * 2);
+            self.mtp.k_norm = alloc_upload_raw(&self.arena, sf.require("mtp.layers.0.self_attn.k_norm.weight"), head_dim * 2);
+
+            self.mtp.fc = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.fc.weight", hidden_dim, hidden_dim * 2, d_tmp);
+            self.mtp.q_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.self_attn.q_proj.weight", qg_dim, hidden_dim, d_tmp);
+            self.mtp.k_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.self_attn.k_proj.weight", kv_dim, hidden_dim, d_tmp);
+            self.mtp.v_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.self_attn.v_proj.weight", kv_dim, hidden_dim, d_tmp);
+            self.mtp.o_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.self_attn.o_proj.weight", hidden_dim, q_dim, d_tmp);
+            self.mtp.gate_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.mlp.gate_proj.weight", intermediate_dim, hidden_dim, d_tmp);
+            self.mtp.up_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.mlp.up_proj.weight", intermediate_dim, hidden_dim, d_tmp);
+            self.mtp.down_proj = load_bf16_as_fp8_linear(&self.arena, &sf, "mtp.layers.0.mlp.down_proj.weight", hidden_dim, intermediate_dim, d_tmp);
+        }
+
         if (has_ablation) {
             load_ablation(&self.arena, &sf_abl, has_ablation_detectors, &self.ablation);
         }
@@ -270,11 +313,12 @@ pub const Qwen38Weights = struct {
 
         const elapsed_s: f64 = @as(f64, @floatFromInt(sys.monotonic_ns() - start_ns)) / 1e9;
         sys.print(
-            "[qwen38-weights] Loaded 64L Qwen3.8-27B-NVFP4 in {d:.2}s (VRAM arena={d:.2} GiB, embed={s}, ablation={s})\n",
+            "[qwen38-weights] Loaded 64L Qwen3.8-27B-NVFP4 in {d:.2}s (VRAM arena={d:.2} GiB, embed={s}, mtp={s}, ablation={s})\n",
             .{
                 elapsed_s,
                 @as(f64, @floatFromInt(self.arena.cap)) / (1024.0 * 1024.0 * 1024.0),
                 if (embed_on_host) "HOST_PINNED" else "GPU",
+                if (self.mtp.has_mtp) "FP8" else "OFF",
                 if (self.ablation.active) (if (self.ablation.has_detectors) "FISHER_LDA" else "DIRECTIONAL") else "OFF",
             },
         );
@@ -285,6 +329,7 @@ pub const Qwen38Weights = struct {
 fn compute_total_vram_bytes(
     embed_on_host: bool,
     lm_is_nvfp4: bool,
+    has_mtp: bool,
     has_ablation: bool,
     has_ablation_detectors: bool,
 ) u64 {
@@ -322,6 +367,17 @@ fn compute_total_vram_bytes(
         total += nvfp4_bytes(intermediate_dim, hidden_dim); // gate_proj
         total += nvfp4_bytes(intermediate_dim, hidden_dim); // up_proj
         total += nvfp4_bytes(hidden_dim, intermediate_dim); // down_proj
+    }
+
+    if (has_mtp) {
+        total += align256(@as(u64, hidden_dim) * 2) * 5; // pre_fc_norm_emb, pre_fc_norm_hid, norm, input_norm, post_norm
+        total += align256(@as(u64, head_dim) * 2) * 2; // q_norm, k_norm
+        total += fp8_bytes(hidden_dim, hidden_dim * 2); // fc
+        total += fp8_bytes(qg_dim, hidden_dim); // q_proj
+        total += fp8_bytes(kv_dim, hidden_dim) * 2; // k_proj, v_proj
+        total += fp8_bytes(hidden_dim, q_dim); // o_proj
+        total += fp8_bytes(intermediate_dim, hidden_dim) * 2; // gate_proj, up_proj
+        total += fp8_bytes(hidden_dim, intermediate_dim); // down_proj
     }
 
     if (has_ablation) {
@@ -394,6 +450,31 @@ fn load_bf16_linear(
         .rows = @intCast(rows),
         .cols = @intCast(cols),
         .data = data_ptr,
+        .global_scale = 1.0,
+    };
+}
+
+fn load_bf16_as_fp8_linear(
+    arena: *arena_mod.GpuArena,
+    sf: *const safetensors.SafetensorsSet,
+    key: []const u8,
+    rows: u32,
+    cols: u32,
+    d_tmp: *anyopaque,
+) cuda.CLinearWeight {
+    const ref = sf.require(key);
+    const bf16_bytes: u64 = @as(u64, rows) * cols * 2;
+    sys.check(ref.meta.byte_length == bf16_bytes);
+    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(d_tmp, ref.ptr(), @intCast(bf16_bytes)));
+    const data_ptr = arena.alloc_raw(@as(u64, rows) * cols);
+    const row_scales = arena.alloc_many(f32, rows);
+    cuda.qwen38_bf16_to_fp8_rowwise(d_tmp, data_ptr, row_scales, @intCast(rows), @intCast(cols));
+    return .{
+        .kind = @intFromEnum(constants.WeightKind.fp8),
+        .rows = @intCast(rows),
+        .cols = @intCast(cols),
+        .data = data_ptr,
+        .row_scales = row_scales,
         .global_scale = 1.0,
     };
 }

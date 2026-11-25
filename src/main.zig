@@ -49,6 +49,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var runs: u32 = 5;
     var ctx: u32 = if (std.mem.eql(u8, command, "serve")) 262144 else 8192;
     var use_graphs: bool = true;
+    var use_mtp: bool = true;
+    var mtp_k: u32 = 4;
     var embed_on_host: bool = false;
     var raw_prompt: bool = false;
     var raw_thinking: bool = false;
@@ -124,6 +126,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             embed_on_host = true;
         } else if (std.mem.eql(u8, arg, "--no-graph")) {
             use_graphs = false;
+        } else if (std.mem.eql(u8, arg, "--no-mtp")) {
+            use_mtp = false;
+        } else if (std.mem.eql(u8, arg, "--mtp-k") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            mtp_k = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 3;
         } else if (std.mem.eql(u8, arg, "--image") and arg_i + 1 < argv.len) {
             arg_i += 1;
             image_path = std.mem.span(argv[arg_i]);
@@ -200,6 +207,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var engine: engine_mod.Qwen38Engine = .{};
     engine.init(&weights, ctx, use_graphs, kv_format);
+    engine.use_mtp = use_mtp;
+    engine.mtp_k = mtp_k;
     engine.sample_params = .{
         .temperature = temperature,
         .top_p = top_p,
@@ -457,9 +466,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const res = engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_im_end, tokenizer.id_endoftext, null, null, out_tokens);
         const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
         const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+        const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
         sys.print(
-            "[llm-engine-5090-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (kv={s})\n",
-            .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, kv_format.name() },
+            "[llm-engine-5090-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (kv={s}, mtp_avg={d:.2} tok/step)\n",
+            .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, kv_format.name(), avg_step },
         );
         print_token_csv("TOKENS:", out_tokens[0..res.tokens_generated]);
         print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
