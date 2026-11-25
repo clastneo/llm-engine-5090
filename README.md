@@ -20,8 +20,12 @@ A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine a
   - Uses a tiny **~5.25 MiB** runtime sidecar (`qwen38-27b-ablation.safetensors`) applying detector-gated directional projection removal only when the Fisher-LDA refusal detector fires:
     $$y \;\leftarrow\; y \;-\; w_l \cdot \mathbb{I}(d_l \cdot y > \tau_l) \cdot \max(r_l \cdot y - c_l,\; 0) \cdot r_l$$
   - Built-in `llm-engine-5090 dump-writes` subcommand extracts all 64-layer residual writes directly on the RTX 5090 (no 54 GiB BF16 download required!).
+- **Native 27-Layer Qwen3.8 Vision & Video Encoder (0 VRAM Standby)**:
+  - Lazy-loads all 333 BF16 `model.visual.*` tensors (`~1.08 GiB` total including scratch, `~0.11 s` warm load) directly from the same official checkpoint ONLY when an image or video request arrives — **0 extra VRAM** for text-only sessions.
+  - Exact `qwen3_5_vision` math: 3D `Conv3d` patch embedding (`patch=16`, `spatial_merge=2`, `temporal_patch=2`), bilinear `48×48` positional interpolation, axial 2D Vision RoPE, 27 BF16 cuBLAS Tensor Core ViT blocks, 2×2 Spatial Merger, timestamped video framing (`<0.5 seconds>`), and **Interleaved 3D M-RoPE (`mrope_section=[11, 11, 10]`)** with zero overhead on `B=1` text decode.
+  - Supports PNG/JPEG/WebP/GIF images and MP4/WebM/MKV/MOV videos via CLI (`--image` / `--video`) and OpenAI `image_url` / `video_url` APIs.
 - **OpenAI HTTP/1.1 + SSE Server**:
-  - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE & non-streaming JSON)
+  - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE & non-streaming JSON, multimodal `image_url` & `video_url`)
   - Native Qwen3.8 ChatML template, `<think>...</think>` streaming separation into `reasoning_content`, and Qwen3.8 XML `<tool_call>` → OpenAI `tool_calls` conversion.
 
 ---
@@ -60,7 +64,7 @@ A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine a
 ## Requirements & Build
 
 - **GPU**: NVIDIA RTX 5090 (Blackwell `sm_120a`, 32 GiB VRAM)
-- **Toolchain**: Linux / WSL2 Ubuntu 24.04, CUDA Toolkit 12.8+ / 13.x (`nvcc`), Zig `0.17.1`
+- **Toolchain**: Linux / WSL2 Ubuntu 24.04, CUDA Toolkit 12.8+ / 13.x (`nvcc`), Zig `0.17.1`, `ffmpeg` (for image/video frame decoding)
 - **Model Checkpoint**: [`nvidia/Qwen3.8-27B-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4) (21.95 GB)
 
 ```bash
@@ -77,6 +81,16 @@ zig build                     # builds ReleaseFast ./zig-out/bin/llm-engine-5090
 ./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
   --prompt "Write a thread-safe LRU cache in Python." \
   --effort none --kv q4 --ctx 8192 --max-tokens 256 --temp 0.0
+
+# Native Image & Video Understanding (uses model.visual.* from the same checkpoint)
+./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
+  --image /path/to/photo.png --prompt "Describe this image in detail." \
+  --effort none --kv q4 --ctx 8192
+
+./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
+  --video /path/to/clip.mp4 --fps 2 --max-frames 32 \
+  --prompt "Describe what happens from start to end." \
+  --effort none --kv q4 --ctx 8192
 
 # Multi-run median decode benchmark
 ./zig-out/bin/llm-engine-5090 bench /opt/models/qwen38-27b-nvfp4 \
@@ -115,6 +129,7 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, WSL2 Ubuntu 24.04,
 | 8K Baseline | 8,192 | Q4 Asym (g32) | GPU | Off | `18.78 + 0.51 = 19.29 GiB` | **80.40 tok/s** (peak `81.06`) | ~1,543 GB/s |
 | 8K Ablated | 8,192 | Q4 Asym (g32) | GPU | Fisher-LDA (`5.25 MiB`) | `18.78 + 0.51 = 19.29 GiB` | **78.62 tok/s** | ~1,509 GB/s |
 | **256K Flagship** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`16.41 + 5.36 = 21.77 GiB`** | **83.14 tok/s** (peak `83.24`) | **~1,595 GB/s** (~89% GDDR7 peak) |
+| **256K + Native ViT (Image/Video)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`+1.08 GiB` lazy on demand** | **80.5–82.8 tok/s** | ~6 GiB free on 32 GiB 5090 |
 
 - **Prefill Throughput** (~2,471 tokens, `ctx=8192`, Q4 KV, Fisher-LDA ON): **`~846 tok/s`** (`2,920 ms`).
 - **Warm Checkpoint Load Time**: **`2.3–3.7 s`** (single `mmap` + H2D transfer into one contiguous GPU arena).

@@ -13,6 +13,7 @@ const cuda = @import("cuda.zig");
 const qw = @import("weights.zig");
 const sys = @import("sys.zig");
 const arena_mod = @import("arena.zig");
+const vision_mod = @import("vision.zig");
 
 pub const prefill_chunk_max: u32 = 128;
 
@@ -47,6 +48,8 @@ pub const Qwen38Engine = struct {
 
     // Device state pointers
     d_pos: *i32 = undefined,
+    d_rope_delta: *i32 = undefined,
+    d_pos3: [*]i32 = undefined, // [3 * prefill_chunk_max]
     d_tokens: [*]i32 = undefined, // [prefill_chunk_max]
     d_out_tokens: [*]i32 = undefined, // [1]
     d_sample_cfg: *cuda.CSampleConfig = undefined,
@@ -110,6 +113,8 @@ pub const Qwen38Engine = struct {
 
         var total: u64 = 0;
         total += align256(4); // d_pos
+        total += align256(4); // d_rope_delta
+        total += align256(B * 3 * 4); // d_pos3
         total += align256(B * 4); // d_tokens
         total += align256(4); // d_out_tokens
         total += align256(@sizeOf(cuda.CSampleConfig));
@@ -138,6 +143,8 @@ pub const Qwen38Engine = struct {
         self.arena = arena_mod.GpuArena.init(total);
 
         self.d_pos = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
+        self.d_rope_delta = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
+        self.d_pos3 = self.arena.alloc_many(i32, prefill_chunk_max * 3);
         self.d_tokens = self.arena.alloc_many(i32, prefill_chunk_max);
         self.d_out_tokens = self.arena.alloc_many(i32, 1);
         self.d_sample_cfg = @ptrCast(@alignCast(self.arena.alloc_raw(@sizeOf(cuda.CSampleConfig))));
@@ -217,6 +224,7 @@ pub const Qwen38Engine = struct {
         self.cur_pos = 0;
         const zero: i32 = 0;
         sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&zero), 4, self.stream));
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_rope_delta), @ptrCast(&zero), 4, self.stream));
         const conv_bytes: usize = qw.gdn_conv_dim * 3 * 4;
         const rec_bytes: usize = qw.gdn_num_v_heads * qw.gdn_head_dim * qw.gdn_head_dim * 4;
         var gi: u32 = 0;
@@ -267,11 +275,13 @@ pub const Qwen38Engine = struct {
         }
     }
 
-    fn forward_batch(self: *Qwen38Engine, B: i32, run_lm_head: bool, dump_writes_enabled: bool) void {
+    fn forward_batch(self: *Qwen38Engine, B: i32, run_lm_head: bool, dump_writes_enabled: bool, use_pos3: bool, skip_embed: bool) void {
         const w = self.weights;
         const kv_fmt_i: i32 = @intFromEnum(self.kv_format);
 
-        cuda.qwen38_embed_lookup(w.embed.?, self.d_tokens, self.d_x, B, self.stream);
+        if (!skip_embed) {
+            cuda.qwen38_embed_lookup(w.embed.?, self.d_tokens, self.d_x, B, self.stream);
+        }
         const can_fuse_norm = !dump_writes_enabled;
         if (can_fuse_norm) {
             cuda.qwen38_rmsnorm_f16(self.d_x, w.layers[0].input_norm.?, self.d_norm_h, B, self.stream);
@@ -309,6 +319,8 @@ pub const Qwen38Engine = struct {
                     @intCast(self.max_seq),
                     B,
                     self.d_pos,
+                    if (use_pos3) self.d_pos3 else null,
+                    self.d_rope_delta,
                     self.stream,
                 );
 
@@ -432,7 +444,7 @@ pub const Qwen38Engine = struct {
     fn ensure_decode_graph(self: *Qwen38Engine) void {
         if (!self.use_graphs or self.decode_graph != null) return;
         sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
-        self.forward_batch(1, true, false);
+        self.forward_batch(1, true, false, false, false);
         var exec: ?*anyopaque = null;
         sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, &exec));
         self.decode_graph = exec;
@@ -454,11 +466,80 @@ pub const Qwen38Engine = struct {
                 chunk * 4,
                 self.stream,
             ));
-            self.forward_batch(@intCast(chunk), is_last, false);
+            self.forward_batch(@intCast(chunk), is_last, false, false, false);
             self.cur_pos += @intCast(chunk);
             off += chunk;
         }
 
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(
+            @ptrCast(self.h_tok_out),
+            @ptrCast(self.d_out_tokens),
+            4,
+            self.stream,
+        ));
+        sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+        return self.h_tok_out.*;
+    }
+
+    /// Multimodal prefill with exact Qwen3.8 3D Interleaved M-RoPE and injected visual embeddings.
+    pub fn prefill_and_sample_first_mm(
+        self: *Qwen38Engine,
+        tokens: []const i32,
+        pos3: []const i32,
+        spans: []const vision_mod.VisSpan,
+        vis_embeds: []const f32,
+        mrope_delta: i32,
+    ) i32 {
+        sys.check(tokens.len > 0);
+        sys.check(self.cur_pos + tokens.len <= self.max_seq);
+        sys.check(pos3.len >= tokens.len * 3);
+        self.upload_sample_cfg(false);
+
+        var off: usize = 0;
+        while (off < tokens.len) {
+            const rem = tokens.len - off;
+            const chunk: usize = @min(rem, prefill_chunk_max);
+            const is_last = (off + chunk == tokens.len);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(
+                @ptrCast(self.d_tokens),
+                @ptrCast(tokens.ptr + off),
+                chunk * 4,
+                self.stream,
+            ));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(
+                @ptrCast(self.d_pos3),
+                @ptrCast(pos3.ptr + off * 3),
+                chunk * 3 * 4,
+                self.stream,
+            ));
+            // Fill text embeddings first, then overwrite any overlapping visual spans directly in d_x!
+            cuda.qwen38_embed_lookup(self.weights.embed.?, self.d_tokens, self.d_x, @intCast(chunk), self.stream);
+            for (spans) |sp| {
+                const s0 = sp.prompt_offset;
+                const s1 = s0 + sp.token_count;
+                const c0 = off;
+                const c1 = off + chunk;
+                const ov0 = @max(s0, c0);
+                const ov1 = @min(s1, c1);
+                if (ov0 < ov1) {
+                    const n_ov = ov1 - ov0;
+                    const dst_slot = ov0 - c0;
+                    const emb_slot = sp.embed_offset + (ov0 - s0);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(
+                        @ptrCast(self.d_x + dst_slot * qw.hidden_dim),
+                        @ptrCast(vis_embeds.ptr + emb_slot * qw.hidden_dim),
+                        n_ov * qw.hidden_dim * 4,
+                        self.stream,
+                    ));
+                }
+            }
+            self.forward_batch(@intCast(chunk), is_last, false, true, true);
+            self.cur_pos += @intCast(chunk);
+            off += chunk;
+        }
+
+        // Upload mrope_delta for subsequent B=1 CUDA-Graph text decode steps!
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_rope_delta), @ptrCast(&mrope_delta), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(
             @ptrCast(self.h_tok_out),
             @ptrCast(self.d_out_tokens),
@@ -476,12 +557,54 @@ pub const Qwen38Engine = struct {
             self.ensure_decode_graph();
             sys.check_cuda(cuda.le5090_cuda_graph_launch(self.decode_graph.?, self.stream));
         } else {
-            self.forward_batch(1, true, false);
+            self.forward_batch(1, true, false, false, false);
         }
         self.cur_pos += 1;
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
         return self.h_tok_out.*;
+    }
+
+    pub fn generate_mm(
+        self: *Qwen38Engine,
+        prompt_tokens: []const i32,
+        pos3: []const i32,
+        spans: []const vision_mod.VisSpan,
+        vis_embeds: []const f32,
+        mrope_delta: i32,
+        max_new_tokens: u32,
+        eos_id: i32,
+        eos_id2: i32,
+        callback: ?TokenCallback,
+        cb_ctx: ?*anyopaque,
+        out_tokens: ?[]i32,
+    ) GenerateResult {
+        self.reset();
+        const t0 = sys.monotonic_ns();
+        var next_tok = self.prefill_and_sample_first_mm(prompt_tokens, pos3, spans, vis_embeds, mrope_delta);
+        const t1 = sys.monotonic_ns();
+
+        var res: GenerateResult = .{
+            .prefill_ms = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0,
+        };
+
+        const td0 = sys.monotonic_ns();
+        var step: u32 = 0;
+        while (step < max_new_tokens) : (step += 1) {
+            if (out_tokens) |ob| {
+                if (step < ob.len) ob[step] = next_tok;
+            }
+            res.tokens_generated += 1;
+            if (callback) |cb| {
+                if (!cb(cb_ctx.?, next_tok)) break;
+            }
+            if (next_tok == eos_id or (eos_id2 >= 0 and next_tok == eos_id2)) break;
+            if (step + 1 >= max_new_tokens or self.cur_pos + 1 >= self.max_seq) break;
+            next_tok = self.decode_step(next_tok);
+        }
+        const td1 = sys.monotonic_ns();
+        res.decode_ms = @as(f64, @floatFromInt(td1 - td0)) / 1_000_000.0;
+        return res;
     }
 
     pub fn generate(
@@ -544,7 +667,7 @@ pub const Qwen38Engine = struct {
                 chunk * 4,
                 self.stream,
             ));
-            self.forward_batch(@intCast(chunk), false, is_last);
+            self.forward_batch(@intCast(chunk), false, is_last, false, false);
             self.cur_pos += @intCast(chunk);
             off += chunk;
         }
@@ -572,7 +695,7 @@ pub const Qwen38Engine = struct {
         while (i < tokens.len) : (i += 1) {
             self.h_tok_in.* = tokens[i];
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
-            self.forward_batch(1, true, false);
+            self.forward_batch(1, true, false, false, false);
             self.cur_pos += 1;
             sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(
                 @ptrCast(row_buf.ptr),

@@ -9,6 +9,7 @@ const std = @import("std");
 const qe = @import("engine.zig");
 const sys = @import("sys.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const vision_mod = @import("vision.zig");
 
 const req_buf_bytes: usize = 32 * 1024 * 1024;
 const render_buf_bytes: usize = 32 * 1024 * 1024;
@@ -266,6 +267,7 @@ const QwenStreamParser = struct {
 pub fn run_qwen_openai_server(
     engine: *qe.Qwen38Engine,
     tokenizer: *const tokenizer_mod.Tokenizer,
+    vision: ?*vision_mod.Qwen38Vision,
     cfg: QwenServerConfig,
 ) u8 {
     _ = sys.signal(sys.SIGPIPE, sys.SIG_IGN);
@@ -316,7 +318,7 @@ pub fn run_qwen_openai_server(
             if (g_stop.load(.acquire)) break;
             continue;
         }
-        handle_client(cfd, engine, tokenizer, cfg, &bufs);
+        handle_client(cfd, engine, tokenizer, vision, cfg, &bufs);
         _ = sys.close(cfd);
     }
     const rem_fd = g_lfd.swap(-1, .acq_rel);
@@ -328,6 +330,7 @@ fn handle_client(
     cfd: i32,
     engine: *qe.Qwen38Engine,
     tokenizer: *const tokenizer_mod.Tokenizer,
+    vision: ?*vision_mod.Qwen38Vision,
     cfg: QwenServerConfig,
     bufs: *Buffers,
 ) void {
@@ -380,10 +383,22 @@ fn handle_client(
     var enable_thinking = !std.mem.eql(u8, effort, "none");
     if (extract_bool_field(body, "enable_thinking")) |et| enable_thinking = et;
 
-    // Render Qwen3.8 ChatML prompt
-    var rw = sys.BufWriter.init(bufs.render);
-    render_qwen_chatml(&rw, messages_raw, tools_raw, effort, enable_thinking, bufs.scratch);
-    const prompt_len = tokenizer.encode_into(rw.slice(), true, &bufs.tok_scratch, bufs.prompt_ids);
+    // Detect multimodal content (image_url / video_url / image / video)
+    const is_mm = (vision != null) and has_multimodal_marker(messages_raw);
+    var mm_prompt: ?vision_mod.MMPrompt = null;
+    defer if (mm_prompt) |*mp| mp.deinit();
+
+    var prompt_len: usize = 0;
+    if (is_mm) {
+        var mp = vision_mod.MMPrompt.init(prompt_tokens_max, 16384);
+        render_qwen_chatml_mm(&mp, tokenizer, &bufs.tok_scratch, vision.?, messages_raw, tools_raw, enable_thinking, bufs.scratch);
+        prompt_len = mp.len;
+        mm_prompt = mp;
+    } else {
+        var rw = sys.BufWriter.init(bufs.render);
+        render_qwen_chatml(&rw, messages_raw, tools_raw, effort, enable_thinking, bufs.scratch);
+        prompt_len = tokenizer.encode_into(rw.slice(), true, &bufs.tok_scratch, bufs.prompt_ids);
+    }
     if (prompt_len == 0 or prompt_len >= cfg.context_tokens_max) {
         send_http(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"Prompt empty or exceeds context\"}}");
         return;
@@ -431,15 +446,30 @@ fn handle_client(
             .id_hex = &id_hex,
             .model_name = cfg.model_name,
         };
-        const res = engine.generate(
-            bufs.prompt_ids[0..prompt_len],
-            max_tokens_req,
-            tokenizer.id_im_end,
-            tokenizer.id_endoftext,
-            StreamCtx.on_tok,
-            @ptrCast(&sctx),
-            null,
-        );
+        const res = if (mm_prompt) |*mp|
+            engine.generate_mm(
+                mp.tokens[0..mp.len],
+                mp.pos3[0 .. mp.len * 3],
+                mp.spans[0..mp.span_count],
+                mp.vis_embeds,
+                mp.mrope_delta(),
+                max_tokens_req,
+                tokenizer.id_im_end,
+                tokenizer.id_endoftext,
+                StreamCtx.on_tok,
+                @ptrCast(&sctx),
+                null,
+            )
+        else
+            engine.generate(
+                bufs.prompt_ids[0..prompt_len],
+                max_tokens_req,
+                tokenizer.id_im_end,
+                tokenizer.id_endoftext,
+                StreamCtx.on_tok,
+                @ptrCast(&sctx),
+                null,
+            );
         // Emit tool calls if any
         if (parser.tool_count > 0) {
             var sw = sys.BufWriter.init(bufs.sse);
@@ -486,15 +516,30 @@ fn handle_client(
         }
     };
     var cctx: CollectCtx = .{ .parser = &parser };
-    const res = engine.generate(
-        bufs.prompt_ids[0..prompt_len],
-        max_tokens_req,
-        tokenizer.id_im_end,
-        tokenizer.id_endoftext,
-        CollectCtx.on_tok,
-        @ptrCast(&cctx),
-        null,
-    );
+    const res = if (mm_prompt) |*mp|
+        engine.generate_mm(
+            mp.tokens[0..mp.len],
+            mp.pos3[0 .. mp.len * 3],
+            mp.spans[0..mp.span_count],
+            mp.vis_embeds,
+            mp.mrope_delta(),
+            max_tokens_req,
+            tokenizer.id_im_end,
+            tokenizer.id_endoftext,
+            CollectCtx.on_tok,
+            @ptrCast(&cctx),
+            null,
+        )
+    else
+        engine.generate(
+            bufs.prompt_ids[0..prompt_len],
+            max_tokens_req,
+            tokenizer.id_im_end,
+            tokenizer.id_endoftext,
+            CollectCtx.on_tok,
+            @ptrCast(&cctx),
+            null,
+        );
 
     const finish_reason = if (parser.tool_count > 0) "tool_calls" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
     var w = sys.BufWriter.init(bufs.resp);
@@ -623,6 +668,154 @@ fn render_qwen_chatml(
     } else {
         _ = w.put_slice("<think>\n\n</think>\n\n");
     }
+}
+
+fn has_multimodal_marker(messages_json: []const u8) bool {
+    return std.mem.indexOf(u8, messages_json, "\"image_url\"") != null or
+        std.mem.indexOf(u8, messages_json, "\"video_url\"") != null or
+        std.mem.indexOf(u8, messages_json, "\"type\":\"image\"") != null or
+        std.mem.indexOf(u8, messages_json, "\"type\": \"image\"") != null or
+        std.mem.indexOf(u8, messages_json, "\"type\":\"video\"") != null or
+        std.mem.indexOf(u8, messages_json, "\"type\": \"video\"") != null;
+}
+
+fn render_qwen_chatml_mm(
+    mp: *vision_mod.MMPrompt,
+    tok: *const tokenizer_mod.Tokenizer,
+    tok_scratch: *tokenizer_mod.TokenizerScratch,
+    vision: *vision_mod.Qwen38Vision,
+    messages_json: []const u8,
+    tools_raw: ?[]const u8,
+    enable_thinking: bool,
+    scratch: []u8,
+) void {
+    var pos: usize = 1;
+    var has_sys = false;
+    var sys_emitted = false;
+    const has_tools = if (tools_raw) |tr| (tr.len > 2 and tr[0] == '[') else false;
+
+    if (has_tools) {
+        mp.push_text(tok, tok_scratch, "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+        mp.push_text(tok, tok_scratch, tools_raw.?);
+        mp.push_text(tok, tok_scratch, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n");
+        sys_emitted = true;
+    }
+
+    var iter: u32 = 0;
+    while (pos < messages_json.len and iter < 512) : (iter += 1) {
+        tokenizer_mod.skip_ws(messages_json, &pos);
+        if (pos >= messages_json.len or messages_json[pos] == ']') break;
+        const mstart = pos;
+        tokenizer_mod.skip_json_value(messages_json, &pos);
+        const mobj = messages_json[mstart..pos];
+
+        var rbuf: [32]u8 = undefined;
+        const role = extract_string_field(mobj, "role", &rbuf) orelse "user";
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            has_sys = true;
+            if (!sys_emitted) {
+                mp.push_text(tok, tok_scratch, "<|im_start|>system\n");
+                sys_emitted = true;
+            } else {
+                mp.push_text(tok, tok_scratch, "\n\n");
+            }
+            mp.push_text(tok, tok_scratch, extract_content_text(mobj, scratch));
+            mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+        } else {
+            if (sys_emitted and !has_sys) {
+                mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+                has_sys = true;
+            }
+            if (std.mem.eql(u8, role, "tool")) {
+                mp.push_text(tok, tok_scratch, "<|im_start|>user\n<tool_response>\n");
+                mp.push_text(tok, tok_scratch, extract_content_text(mobj, scratch));
+                mp.push_text(tok, tok_scratch, "\n</tool_response><|im_end|>\n");
+            } else {
+                mp.push_text(tok, tok_scratch, "<|im_start|>");
+                mp.push_text(tok, tok_scratch, role);
+                mp.push_text(tok, tok_scratch, "\n");
+                emit_content_mm(mp, tok, tok_scratch, vision, mobj, scratch);
+                mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+            }
+        }
+        tokenizer_mod.skip_ws(messages_json, &pos);
+        if (pos < messages_json.len and messages_json[pos] == ',') pos += 1;
+    }
+    if (sys_emitted and !has_sys) mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+    mp.push_text(tok, tok_scratch, "<|im_start|>assistant\n");
+    if (enable_thinking) {
+        mp.push_text(tok, tok_scratch, "<think>\n");
+    } else {
+        mp.push_text(tok, tok_scratch, "<think>\n\n</think>\n\n");
+    }
+}
+
+fn emit_content_mm(
+    mp: *vision_mod.MMPrompt,
+    tok: *const tokenizer_mod.Tokenizer,
+    tok_scratch: *tokenizer_mod.TokenizerScratch,
+    vision: *vision_mod.Qwen38Vision,
+    mobj: []const u8,
+    scratch: []u8,
+) void {
+    const raw = extract_raw_field(mobj, "content") orelse return;
+    if (raw.len == 0) return;
+    if (raw[0] == '"') {
+        var p: usize = 0;
+        const s = tokenizer_mod.parse_json_string(raw, &p, scratch) orelse return;
+        mp.push_text(tok, tok_scratch, s);
+        return;
+    }
+    if (raw[0] != '[') return;
+
+    var p: usize = 1;
+    var tbuf: [32]u8 = undefined;
+    while (p < raw.len) {
+        tokenizer_mod.skip_ws(raw, &p);
+        if (p >= raw.len or raw[p] == ']') break;
+        const s = p;
+        tokenizer_mod.skip_json_value(raw, &p);
+        const item = raw[s..p];
+
+        const itype = extract_string_field(item, "type", &tbuf) orelse "";
+        if (std.mem.eql(u8, itype, "image_url") or std.mem.eql(u8, itype, "image")) {
+            if (extract_media_url(item, "image_url", "image", scratch)) |url| {
+                if (vision.encode_image(url, 768 * 768)) |enc| {
+                    var med = enc;
+                    defer med.deinit();
+                    mp.push_media(tok, tok_scratch, &med);
+                }
+            }
+        } else if (std.mem.eql(u8, itype, "video_url") or std.mem.eql(u8, itype, "video")) {
+            const fps: f32 = extract_f32_field(item, "fps") orelse 1.0;
+            const max_f: u32 = @intCast(@max(2, @min(128, extract_i64_field(item, "max_frames") orelse 32)));
+            if (extract_media_url(item, "video_url", "video", scratch)) |url| {
+                if (vision.encode_video(url, fps, max_f, 384 * 384)) |enc| {
+                    var med = enc;
+                    defer med.deinit();
+                    mp.push_media(tok, tok_scratch, &med);
+                }
+            }
+        } else if (extract_string_field(item, "text", scratch)) |ts| {
+            mp.push_text(tok, tok_scratch, ts);
+        }
+
+        tokenizer_mod.skip_ws(raw, &p);
+        if (p < raw.len and raw[p] == ',') p += 1;
+    }
+}
+
+fn extract_media_url(item: []const u8, k1: []const u8, k2: []const u8, scratch: []u8) ?[]const u8 {
+    if (extract_raw_field(item, k1)) |v| {
+        if (v.len > 0 and v[0] == '{') {
+            return extract_string_field(v, "url", scratch);
+        } else if (v.len > 0 and v[0] == '"') {
+            var p: usize = 0;
+            return tokenizer_mod.parse_json_string(v, &p, scratch);
+        }
+    }
+    if (extract_string_field(item, k2, scratch)) |s| return s;
+    return extract_string_field(item, "url", scratch);
 }
 
 fn extract_content_text(mobj: []const u8, scratch: []u8) []const u8 {

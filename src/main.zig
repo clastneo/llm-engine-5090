@@ -6,6 +6,7 @@ const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
 const sys = @import("sys.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 
 const bench_runs_max: usize = 64;
@@ -34,6 +35,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var ref_path: []const u8 = "";
     var effort: []const u8 = "medium";
     var api_key: []const u8 = "";
+    var image_path: []const u8 = "";
+    var video_path: []const u8 = "";
+    var video_fps: f32 = 1.0;
+    var video_max_frames: u32 = 32;
 
     var port: u16 = 8000;
     var temperature: f32 = if (std.mem.eql(u8, command, "serve")) 0.7 else 0.0;
@@ -119,6 +124,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             embed_on_host = true;
         } else if (std.mem.eql(u8, arg, "--no-graph")) {
             use_graphs = false;
+        } else if (std.mem.eql(u8, arg, "--image") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            image_path = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--video") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            video_path = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--fps") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            video_fps = std.fmt.parseFloat(f32, std.mem.span(argv[arg_i])) catch 1.0;
+        } else if (std.mem.eql(u8, arg, "--max-frames") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            video_max_frames = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 32;
         } else if (std.mem.eql(u8, arg, "--raw")) {
             raw_prompt = true;
         } else if (std.mem.eql(u8, arg, "--raw-thinking")) {
@@ -191,8 +208,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     defer engine.deinit();
 
+    var vision: vision_mod.Qwen38Vision = .{};
+    vision.init(model_directory);
+    defer vision.deinit();
+
     if (std.mem.eql(u8, command, "serve")) {
-        return server_mod.run_qwen_openai_server(&engine, &tokenizer, .{
+        return server_mod.run_qwen_openai_server(&engine, &tokenizer, &vision, .{
             .host = host,
             .port = port,
             .model_name = model_name,
@@ -379,6 +400,60 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer sys.free_slice(i32, out_tokens);
 
     if (std.mem.eql(u8, command, "generate")) {
+        if (image_path.len > 0 or video_path.len > 0) {
+            var mp = vision_mod.MMPrompt.init(cli_tokens_max, 16384);
+            defer mp.deinit();
+            const enable_thinking = !std.mem.eql(u8, effort, "none");
+            mp.push_text(&tokenizer, &scratch, "<|im_start|>user\n");
+            if (image_path.len > 0) {
+                var med = vision.encode_image(image_path, 768 * 768) orelse {
+                    sys.eprint("[vision] Failed to encode --image '{s}'\n", .{image_path});
+                    return 1;
+                };
+                defer med.deinit();
+                mp.push_media(&tokenizer, &scratch, &med);
+            }
+            if (video_path.len > 0) {
+                var med = vision.encode_video(video_path, video_fps, video_max_frames, 384 * 384) orelse {
+                    sys.eprint("[vision] Failed to encode --video '{s}'\n", .{video_path});
+                    return 1;
+                };
+                defer med.deinit();
+                mp.push_media(&tokenizer, &scratch, &med);
+            }
+            if (prompt_text.len > 0) {
+                mp.push_text(&tokenizer, &scratch, prompt_text);
+            } else {
+                mp.push_text(&tokenizer, &scratch, "Describe what you see in detail.");
+            }
+            mp.push_text(&tokenizer, &scratch, "<|im_end|>\n<|im_start|>assistant\n");
+            if (enable_thinking) {
+                mp.push_text(&tokenizer, &scratch, "<think>\n");
+            } else {
+                mp.push_text(&tokenizer, &scratch, "<think>\n\n</think>\n\n");
+            }
+            const res = engine.generate_mm(
+                mp.tokens[0..mp.len],
+                mp.pos3[0 .. mp.len * 3],
+                mp.spans[0..mp.span_count],
+                mp.vis_embeds,
+                mp.mrope_delta(),
+                max_tokens,
+                tokenizer.id_im_end,
+                tokenizer.id_endoftext,
+                null,
+                null,
+                out_tokens,
+            );
+            const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+            const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+            sys.print(
+                "[llm-engine-5090-generate-mm] prompt={d} (vis={d}) gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (kv={s})\n",
+                .{ mp.len, mp.vis_tok_count, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, kv_format.name() },
+            );
+            print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
+            return 0;
+        }
         const res = engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_im_end, tokenizer.id_endoftext, null, null, out_tokens);
         const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
         const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
@@ -487,7 +562,7 @@ fn print_usage() void {
         "llm-engine-5090 ??Standalone Blackwell sm_120a CUDA + Zig Engine for Qwen3.8-27B\n\n" ++
             "Usage:\n" ++
             "  llm-engine-5090 serve       <model_dir> [--host 0.0.0.0] [--port 8000] [--kv auto|bf16|fp8|q4] [--ctx 262144] [--temp 0.7] [--ablation PATH] [--model-name qwen3.8-27b] [--embed-host]\n" ++
-            "  llm-engine-5090 generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--kv q4] [--ctx 8192] [--max-tokens 256] [--effort none|low|medium|xhigh] [--ablation PATH]\n" ++
+            "  llm-engine-5090 generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--image PATH] [--video PATH] [--fps 1.0] [--max-frames 32] [--kv q4] [--ctx 8192] [--max-tokens 256] [--effort none|low|medium|xhigh] [--ablation PATH]\n" ++
             "  llm-engine-5090 bench       <model_dir> (--prompt TEXT | --tokens CSV) [--runs 5] [--max-tokens 128] [--kv q4] [--ctx 8192]\n" ++
             "  llm-engine-5090 dump-writes <model_dir> --prompt-file <jsonl> --out <writes.bin> [--effort none|medium]\n" ++
             "  llm-engine-5090 logits      <model_dir> (--prompt TEXT | --tokens-file PATH) --out <file.bin>\n" ++

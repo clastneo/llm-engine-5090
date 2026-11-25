@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
     const cuda_sources = [_]struct { src: []const u8, obj: []const u8 }{
         .{ .src = "cuda/kernels_linear.cu", .obj = "kernels_linear.o" },
         .{ .src = "cuda/kernels_qwen38.cu", .obj = "kernels_qwen38.o" },
+        .{ .src = "cuda/kernels_vision.cu", .obj = "kernels_vision.o" },
     };
 
     for (cuda_sources) |cu| {

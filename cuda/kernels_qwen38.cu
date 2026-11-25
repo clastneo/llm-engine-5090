@@ -366,7 +366,9 @@ q38_full_attn_prep_store_kernel(
     __half* __restrict__ k_scale,
     __half* __restrict__ v_scale,
     int kv_cap,
-    const int32_t* __restrict__ d_pos) {
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_pos3,
+    const int32_t* __restrict__ d_rope_delta) {
     int slot = blockIdx.x;
     int b = blockIdx.y;
     int d = threadIdx.x; // 0..255
@@ -374,6 +376,18 @@ q38_full_attn_prep_store_kernel(
     int warp = d >> 5;
     int pos = (*d_pos) + b;
     if (pos < 0 || pos >= kv_cap) return;
+
+    int pos_t, pos_h, pos_w;
+    if (d_pos3 != nullptr) {
+        pos_t = d_pos3[b * 3 + 0];
+        pos_h = d_pos3[b * 3 + 1];
+        pos_w = d_pos3[b * 3 + 2];
+    } else {
+        int rpos = pos + (d_rope_delta != nullptr ? *d_rope_delta : 0);
+        pos_t = rpos;
+        pos_h = rpos;
+        pos_w = rpos;
+    }
 
     __shared__ float sm_red[8];
     __shared__ float sm_vec[HEAD_DIM];
@@ -397,8 +411,9 @@ q38_full_attn_prep_store_kernel(
         float out_v = normed;
         if (d < ROPE_DIM) {
             int j = (d < ROPE_HALF) ? d : (d - ROPE_HALF);
+            int p_axis = (j % 3 == 0) ? pos_t : ((j % 3 == 1) ? pos_h : pos_w);
             float inv_freq = 1.0f / powf(ROPE_THETA, (float)(2 * j) / (float)ROPE_DIM);
-            float ang = (float)pos * inv_freq;
+            float ang = (float)p_axis * inv_freq;
             float c, s;
             sincosf(ang, &s, &c);
             float a = sm_vec[j];
@@ -430,8 +445,9 @@ q38_full_attn_prep_store_kernel(
     float krot = knorm;
     if (d < ROPE_DIM) {
         int j = (d < ROPE_HALF) ? d : (d - ROPE_HALF);
+        int p_axis = (j % 3 == 0) ? pos_t : ((j % 3 == 1) ? pos_h : pos_w);
         float inv_freq = 1.0f / powf(ROPE_THETA, (float)(2 * j) / (float)ROPE_DIM);
-        float ang = (float)pos * inv_freq;
+        float ang = (float)p_axis * inv_freq;
         float c, s;
         sincosf(ang, &s, &c);
         float a = sm_vec[j];
@@ -1381,21 +1397,21 @@ void qwen38_full_attn_prep_store(
     const void* q_norm_w, const void* k_norm_w,
     float* q_out, void* k_cache, void* v_cache,
     void* k_scale, void* v_scale, int32_t kv_fmt, int32_t kv_cap,
-    int32_t B, const int32_t* d_pos, void* stream) {
+    int32_t B, const int32_t* d_pos, const int32_t* d_pos3, const int32_t* d_rope_delta, void* stream) {
     dim3 grid(llm5090::NUM_HEADS + llm5090::NUM_KV_HEADS, B);
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (kv_fmt == 1) {
         llm5090::q38_full_attn_prep_store_kernel<1><<<grid, 256, 0, s>>>(
             qg, k_in, v_in, static_cast<const __nv_bfloat16*>(q_norm_w), static_cast<const __nv_bfloat16*>(k_norm_w),
-            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos);
+            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos, d_pos3, d_rope_delta);
     } else if (kv_fmt == 2) {
         llm5090::q38_full_attn_prep_store_kernel<2><<<grid, 256, 0, s>>>(
             qg, k_in, v_in, static_cast<const __nv_bfloat16*>(q_norm_w), static_cast<const __nv_bfloat16*>(k_norm_w),
-            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos);
+            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos, d_pos3, d_rope_delta);
     } else {
         llm5090::q38_full_attn_prep_store_kernel<0><<<grid, 256, 0, s>>>(
             qg, k_in, v_in, static_cast<const __nv_bfloat16*>(q_norm_w), static_cast<const __nv_bfloat16*>(k_norm_w),
-            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos);
+            q_out, k_cache, v_cache, static_cast<__half*>(k_scale), static_cast<__half*>(v_scale), kv_cap, d_pos, d_pos3, d_rope_delta);
     }
 }
 

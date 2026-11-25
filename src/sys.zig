@@ -51,6 +51,10 @@ pub extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
 pub extern "c" fn accept(fd: c_int, addr: ?*SockaddrIn, addrlen: ?*u32) c_int;
 pub extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *u32) c_int;
 pub extern "c" fn signal(sig: c_int, handler: usize) usize;
+pub extern "c" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+pub extern "c" fn pclose(fp: *anyopaque) c_int;
+pub extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, fp: *anyopaque) usize;
+pub extern "c" fn unlink(path: [*:0]const u8) c_int;
 extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn __errno_location() *c_int;
 

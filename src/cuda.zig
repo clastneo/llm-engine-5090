@@ -145,6 +145,53 @@ pub extern "c" fn qwen38_gdn_norm_gate_f16(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
+pub const CVisionBlock = extern struct {
+    norm1_w: ?*const anyopaque = null,
+    norm1_b: ?*const anyopaque = null,
+    qkv_w: ?*const anyopaque = null,
+    qkv_b: ?*const anyopaque = null,
+    proj_w: ?*const anyopaque = null,
+    proj_b: ?*const anyopaque = null,
+    norm2_w: ?*const anyopaque = null,
+    norm2_b: ?*const anyopaque = null,
+    fc1_w: ?*const anyopaque = null,
+    fc1_b: ?*const anyopaque = null,
+    fc2_w: ?*const anyopaque = null,
+    fc2_b: ?*const anyopaque = null,
+};
+
+pub const CVisionWeights = extern struct {
+    patch_w: ?*const anyopaque = null,
+    patch_b: ?*const anyopaque = null,
+    pos_embed: ?*const anyopaque = null,
+    blocks: [27]CVisionBlock = @splat(.{}),
+    merger_norm_w: ?*const anyopaque = null,
+    merger_norm_b: ?*const anyopaque = null,
+    merger_fc1_w: ?*const anyopaque = null,
+    merger_fc1_b: ?*const anyopaque = null,
+    merger_fc2_w: ?*const anyopaque = null,
+    merger_fc2_b: ?*const anyopaque = null,
+};
+
+pub const CVisionScratch = extern struct {
+    patches_bf16: ?*anyopaque = null,
+    hidden_f32: ?[*]f32 = null,
+    norm_bf16: ?*anyopaque = null,
+    qkv_f32: ?[*]f32 = null,
+    attn_bf16: ?*anyopaque = null,
+    mlp_f32: ?[*]f32 = null,
+    mlp_bf16: ?*anyopaque = null,
+    out_f32: ?[*]f32 = null,
+};
+
+pub extern "c" fn qwen38_vision_encode_frame_pair(
+    w: *const CVisionWeights,
+    sc: *const CVisionScratch,
+    h_p: i32,
+    w_p: i32,
+    stream: ?*anyopaque,
+) void;
+
 pub extern "c" fn qwen38_full_attn_prep_store(
     qg: [*]const f32,
     k_in: [*]const f32,
@@ -160,6 +207,8 @@ pub extern "c" fn qwen38_full_attn_prep_store(
     kv_cap: i32,
     batch_size: i32,
     d_pos: *const i32,
+    d_pos3: ?[*]const i32,
+    d_rope_delta: ?*const i32,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn qwen38_full_attn_decode(
