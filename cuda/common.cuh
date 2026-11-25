@@ -1,0 +1,134 @@
+﻿#pragma once
+
+#include "config.hpp"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace llm5090 {
+
+// 128-bit non-allocating L1 / 256B-L2 streaming load for weight matrices (keeps activations hot in L1!)
+__device__ __forceinline__ uint4 ld_stream_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint2 ld_stream_u2(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t ld_scale_u8(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.nc.u8 %0, [%1];" : "=h"(v) : "l"(p));
+    return static_cast<uint8_t>(v);
+}
+
+// Blackwell Programmatic Dependent Launch (PDL) overlap helper
+template <class... KArgs, class... Args>
+inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, int block, cudaStream_t stream, Args&&... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(block);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...));
+}
+
+__device__ __forceinline__ uint16_t ld_scale_u16(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+// Blackwell sm_120 hardware PTX FP4 (e2m1x2) -> half2 conversion
+__device__ __forceinline__ __half2 cvt_e2m1x2_to_half2(uint32_t byte_val) {
+    uint32_t out;
+#if __CUDA_ARCH__ >= 1000
+    uint16_t tmp = static_cast<uint16_t>(byte_val);
+    asm("{ .reg .b8 b0, b1;\n"
+        "  mov.b16 {b0, b1}, %1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0; }\n"
+        : "=r"(out) : "h"(tmp));
+#else
+    static constexpr float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    __half2 h = __floats2half2_rn(lut[byte_val & 0xFu], lut[(byte_val >> 4) & 0xFu]);
+    out = *reinterpret_cast<uint32_t*>(&h);
+#endif
+    return *reinterpret_cast<__half2*>(&out);
+}
+
+__device__ __forceinline__ void cvt_e2m1x8_to_half2x4(
+    uint32_t w, __half2& h0, __half2& h1, __half2& h2, __half2& h3) {
+#if __CUDA_ARCH__ >= 1000
+    uint32_t r0, r1, r2, r3;
+    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(w));
+    h0 = *reinterpret_cast<__half2*>(&r0);
+    h1 = *reinterpret_cast<__half2*>(&r1);
+    h2 = *reinterpret_cast<__half2*>(&r2);
+    h3 = *reinterpret_cast<__half2*>(&r3);
+#else
+    h0 = cvt_e2m1x2_to_half2(w & 0xFFu);
+    h1 = cvt_e2m1x2_to_half2((w >> 8) & 0xFFu);
+    h2 = cvt_e2m1x2_to_half2((w >> 16) & 0xFFu);
+    h3 = cvt_e2m1x2_to_half2((w >> 24) & 0xFFu);
+#endif
+}
+
+__device__ __forceinline__ __half2 cvt_e4m3x2_to_half2(uint16_t packed) {
+    uint32_t out;
+#if __CUDA_ARCH__ >= 890
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed));
+#else
+    __nv_fp8x2_e4m3 v;
+    v.__x = packed;
+    __half2 h = static_cast<__half2>(v);
+    out = *reinterpret_cast<uint32_t*>(&h);
+#endif
+    return *reinterpret_cast<__half2*>(&out);
+}
+
+__device__ __forceinline__ float cvt_e4m3_to_float(uint8_t code) {
+    __nv_fp8_e4m3 v;
+    v.__x = code;
+    return static_cast<float>(v);
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+} // namespace llm5090

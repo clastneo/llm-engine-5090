@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+work/
+*.bin
+*.safetensors
+__pycache__/
+*.pyc

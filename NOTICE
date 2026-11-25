@@ -1,0 +1,18 @@
+llm-engine-5090
+Copyright 2026 clastneo
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+Credits & Upstream References:
+- Qwen3.5 / Qwen3.8 architecture & Gated DeltaNet reference math:
+  Qwen Team & Hugging Face Transformers (`modeling_qwen3_5.py`, Apache-2.0)
+- NVFP4 + FP8 mixed-precision checkpoint format:
+  NVIDIA TensorRT Model Optimizer (`nvidia/Qwen3.8-27B-NVFP4`)
+- Blackwell Zig + CUDA single-binary engine design & runtime-gated Fisher-LDA
+  directional ablation methodology inspired by:
+  - squid5090 (Apache-2.0)
+  - satellitedown/inkling-2-mini-abliterated-ingine (Apache-2.0)
+- Gated DeltaNet linear attention formulation:
+  Flash Linear Attention (FLA) / Yang et al.
