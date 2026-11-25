@@ -5,7 +5,7 @@ KV="${2:-q4}"
 CTX="${3:-262144}"
 MODEL_NAME="${4:-qwen38-engine5090}"
 ABLATION="${5:-}"
-MODEL_DIR="${LLM_ENGINE_MODEL_DIR:-/opt/models/qwen38-27b-nvfp4}"
+MODEL_DIR="${6:-${LLM_ENGINE_MODEL_DIR:-/opt/models/qwen38-27b-nvfp4}}"
 
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"

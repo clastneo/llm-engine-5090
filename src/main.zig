@@ -1,8 +1,13 @@
-﻿// llm-engine-5090 ??Standalone Blackwell sm_120a CUDA + Zig Inference Engine for Qwen3.8-27B.
+﻿// llm-engine-5090 -- Standalone Blackwell sm_120a CUDA + Zig Inference Engine
+// Supports both Qwen3.8-27B (Qwen3_5ForConditionalGeneration) and Inkling-2-Mini (Inkling2LoopForConditionalGeneration).
 
 const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
+const inkling2_engine_mod = @import("inkling2_engine.zig");
+const inkling2_server_mod = @import("inkling2_server.zig");
+const inkling2_vision_mod = @import("inkling2_vision.zig");
+const inkling2_weights_mod = @import("inkling2_weights.zig");
 const server_mod = @import("server.zig");
 const sys = @import("sys.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -10,7 +15,20 @@ const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 
 const bench_runs_max: usize = 64;
-const cli_tokens_max: usize = 262_144;
+const cli_tokens_max: usize = 524_288;
+
+fn is_inkling2_model(model_dir: []const u8) bool {
+    var pbuf: [1024]u8 = undefined;
+    const pz = sys.join_path_z(&pbuf, model_dir, "/config.json");
+    const fd = sys.open(pz, sys.O_RDONLY);
+    if (fd < 0) return false;
+    defer _ = sys.close(fd);
+    var buf: [8192]u8 = undefined;
+    const n = sys.read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+    const slice = buf[0..@intCast(n)];
+    return std.mem.indexOf(u8, slice, "\"inkling2_loop\"") != null;
+}
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
@@ -159,8 +177,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         };
     }
 
-    if (ablation_path.len > 0 and !model_name_explicit) {
-        model_name = "qwen3.8-27b-abliterated";
+    const is_inkling2 = is_inkling2_model(model_directory);
+    if (!model_name_explicit) {
+        if (is_inkling2) {
+            model_name = if (ablation_path.len > 0) "inkling-2-mini-abliterated" else "inkling-2-mini";
+        } else if (ablation_path.len > 0) {
+            model_name = "qwen3.8-27b-abliterated";
+        }
     }
 
     var tokenizer: tokenizer_mod.Tokenizer = .{};
@@ -179,7 +202,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var input_slice: []const u8 = prompt_text;
         if (!raw_prompt) {
             var rw = sys.BufWriter.init(render_buf);
-            server_mod.render_qwen_single_user_prompt(&rw, prompt_text, effort);
+            if (is_inkling2) {
+                inkling2_server_mod.render_inkling2_single_user_prompt(&rw, prompt_text, effort);
+            } else {
+                server_mod.render_qwen_single_user_prompt(&rw, prompt_text, effort);
+            }
             input_slice = rw.slice();
         }
         const count = tokenizer.encode_into(input_slice, true, &scratch, prompt_ids_buf);
@@ -198,6 +225,156 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .q4
     else
         .fp8;
+
+    if (is_inkling2) {
+        var iweights: inkling2_weights_mod.Inkling2Weights = .{};
+        if (!iweights.load(model_directory, embed_on_host, ablation_path)) return 1;
+        defer iweights.deinit();
+
+        var iengine: inkling2_engine_mod.Inkling2Engine = .{};
+        iengine.init(&iweights, ctx, use_graphs, kv_format);
+        iengine.use_mtp = use_mtp;
+        iengine.mtp_k = mtp_k;
+        iengine.sample_params = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = if (seed != 0) seed else sys.monotonic_ns(),
+        };
+        defer iengine.deinit();
+
+        var ivision: inkling2_vision_mod.Inkling2Vision = .{};
+        ivision.init(model_directory);
+        defer ivision.deinit();
+
+        if (std.mem.eql(u8, command, "serve")) {
+            return inkling2_server_mod.run_inkling2_openai_server(&iengine, &tokenizer, &ivision, .{
+                .host = host,
+                .port = port,
+                .model_name = model_name,
+                .api_key = api_key,
+                .default_effort = effort,
+                .default_temperature = temperature,
+                .default_top_p = top_p,
+                .default_top_k = top_k,
+                .context_tokens_max = ctx,
+                .raw_thinking = raw_thinking,
+            });
+        }
+
+        if (std.mem.eql(u8, command, "generate") and image_path.len > 0) {
+            var enc_img = ivision.encode_image(image_path, 1280 * 1280) orelse {
+                sys.eprint("[ink2-vision] Failed to encode image '{s}'\n", .{image_path});
+                return 1;
+            };
+            defer enc_img.deinit();
+
+            var plen: usize = 0;
+            var rw = sys.BufWriter.init(render_buf);
+            _ = rw.put_slice("<|message_system|><|content_text|>Thinking effort level: ");
+            _ = rw.put_slice(if (std.mem.eql(u8, effort, "none")) "0" else if (std.mem.eql(u8, effort, "low")) "0.2" else "0.7");
+            _ = rw.put_slice("<|end_message|><|message_user|><|content_image|>");
+            plen += tokenizer.encode_into(rw.slice(), true, &scratch, prompt_ids_buf[plen..]);
+
+            const img_off = plen;
+            const img_cnt: usize = enc_img.token_count;
+            @memset(prompt_ids_buf[img_off .. img_off + img_cnt], inkling2_vision_mod.id_image_placeholder);
+            plen += img_cnt;
+
+            rw.reset();
+            _ = rw.put_slice("<|end_message|><|message_user|><|content_text|>");
+            _ = rw.put_slice(if (prompt_text.len > 0) prompt_text else "Describe this image concisely.");
+            _ = rw.put_slice("<|end_message|>");
+            plen += tokenizer.encode_into(rw.slice(), true, &scratch, prompt_ids_buf[plen..]);
+
+            const spans = [_]inkling2_vision_mod.Ink2VisSpan{.{
+                .prompt_offset = img_off,
+                .embed_offset = 0,
+                .token_count = img_cnt,
+            }};
+            const out_tokens = sys.alloc_zeroed(i32, max_tokens + 16);
+            defer sys.free_slice(i32, out_tokens);
+            const res = iengine.generate_mm(prompt_ids_buf[0..plen], enc_img.embeds, &spans, max_tokens, tokenizer.id_ink_end_sampling, tokenizer.id_endoftext, null, null, out_tokens);
+            const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+            const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+            sys.print(
+                "[llm-engine-5090-inkling2-vision] prompt={d} (img_toks={d}) gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s\n",
+                .{ plen, img_cnt, res.tokens_generated, res.prefill_ms, res.decode_ms, tps },
+            );
+            print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
+            return 0;
+        }
+
+        var prompt_len: usize = 0;
+        if (prompt_text.len > 0 and !has_tokens_arg) {
+            var input_slice: []const u8 = prompt_text;
+            if (!raw_prompt) {
+                var rw = sys.BufWriter.init(render_buf);
+                inkling2_server_mod.render_inkling2_single_user_prompt(&rw, prompt_text, effort);
+                input_slice = rw.slice();
+            }
+            prompt_len = tokenizer.encode_into(input_slice, true, &scratch, prompt_ids_buf);
+        } else if (tokens_file.len > 0) {
+            const fb = sys.alloc_zeroed(u8, 16 * 1024 * 1024);
+            defer sys.free_slice(u8, fb);
+            const loaded = read_file_into(tokens_file, fb) orelse return 1;
+            prompt_len = parse_csv_tokens(loaded, prompt_ids_buf);
+        } else {
+            prompt_len = parse_csv_tokens(tokens_csv, prompt_ids_buf);
+        }
+        if (prompt_len == 0 or prompt_len >= ctx) {
+            sys.eprint("[llm-engine-5090] Invalid prompt_len={d} for ctx={d}\n", .{ prompt_len, ctx });
+            return 1;
+        }
+
+        const out_tokens = sys.alloc_zeroed(i32, max_tokens + 16);
+        defer sys.free_slice(i32, out_tokens);
+
+        if (std.mem.eql(u8, command, "generate")) {
+            const res = iengine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_ink_end_sampling, tokenizer.id_endoftext, null, null, out_tokens);
+            const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+            const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+            const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
+            sys.print(
+                "[llm-engine-5090-inkling2-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (kv={s}, spec_avg={d:.2} tok/step)\n",
+                .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, kv_format.name(), avg_step },
+            );
+            print_token_csv("TOKENS:", out_tokens[0..res.tokens_generated]);
+            print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
+            return 0;
+        }
+
+        if (std.mem.eql(u8, command, "bench")) {
+            const clamped_runs: usize = @max(1, @min(runs, bench_runs_max));
+            var speeds: [bench_runs_max]f64 = @splat(0.0);
+            var last_prefill: f64 = 0.0;
+            var sample_len: usize = 0;
+            var r: usize = 0;
+            while (r < clamped_runs) : (r += 1) {
+                const res = iengine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_ink_end_sampling, tokenizer.id_endoftext, null, null, out_tokens);
+                const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+                const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+                speeds[r] = tps;
+                last_prefill = res.prefill_ms;
+                if (r == 0) sample_len = res.tokens_generated;
+                sys.print("  run {d}/{d}: gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s\n", .{ r + 1, clamped_runs, res.tokens_generated, res.prefill_ms, res.decode_ms, tps });
+            }
+            var si: usize = 1;
+            while (si < clamped_runs) : (si += 1) {
+                const v = speeds[si];
+                var sj: usize = si;
+                while (sj > 0 and speeds[sj - 1] > v) : (sj -= 1) speeds[sj] = speeds[sj - 1];
+                speeds[sj] = v;
+            }
+            const median: f64 = if (clamped_runs % 2 == 1) speeds[clamped_runs / 2] else 0.5 * (speeds[clamped_runs / 2 - 1] + speeds[clamped_runs / 2]);
+            sys.print("MEDIAN: {d:.2} tok/s | prefill={d:.2}ms | kv={s}\n", .{ median, last_prefill, kv_format.name() });
+            print_decoded(&tokenizer, out_tokens[0..sample_len]);
+            return 0;
+        }
+
+        sys.eprint("Unknown Inkling-2-Mini command '{s}'\n", .{command});
+        return 1;
+    }
 
     const use_embed_host: bool = embed_on_host or (ctx > 131072);
 

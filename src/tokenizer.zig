@@ -75,6 +75,9 @@ pub const Tokenizer = struct {
     byte_to_id: [256]i32 = @splat(0),
     max_id: u32 = 0,
 
+    // Pre-tokenizer dialect (auto-detected from tokenizer.json)
+    is_o200k: bool = false,
+
     // Qwen3.8 control token IDs
     id_im_start: i32 = 248045,
     id_im_end: i32 = 248046,
@@ -83,6 +86,18 @@ pub const Tokenizer = struct {
     id_think_close: i32 = 248069,
     id_tool_call_open: i32 = 248058,
     id_tool_call_close: i32 = 248059,
+
+    // Inkling-2-Mini control token IDs
+    id_ink_msg_user: i32 = 200000,
+    id_ink_msg_model: i32 = 200001,
+    id_ink_msg_system: i32 = 200002,
+    id_ink_msg_tool: i32 = 200003,
+    id_ink_content_text: i32 = 200004,
+    id_ink_content_image: i32 = 200005,
+    id_ink_end_sampling: i32 = 200006,
+    id_ink_content_thinking: i32 = 200008,
+    id_ink_end_message: i32 = 200010,
+    id_ink_invoke_tool_json: i32 = 200049,
 
     pub fn load(self: *Tokenizer, model_dir: []const u8) bool {
         const t0 = sys.monotonic_ns();
@@ -311,9 +326,21 @@ pub const Tokenizer = struct {
         self.id_tool_call_open = self.find_special("<tool_call>", 248058);
         self.id_tool_call_close = self.find_special("</tool_call>", 248059);
 
+        self.id_ink_msg_user = self.find_special("<|message_user|>", 200000);
+        self.id_ink_msg_model = self.find_special("<|message_model|>", 200001);
+        self.id_ink_msg_system = self.find_special("<|message_system|>", 200002);
+        self.id_ink_msg_tool = self.find_special("<|message_tool|>", 200003);
+        self.id_ink_content_text = self.find_special("<|content_text|>", 200004);
+        self.id_ink_content_image = self.find_special("<|content_image|>", 200005);
+        self.id_ink_end_sampling = self.find_special("<|content_model_end_sampling|>", 200006);
+        self.id_ink_content_thinking = self.find_special("<|content_thinking|>", 200008);
+        self.id_ink_end_message = self.find_special("<|end_message|>", 200010);
+        self.id_ink_invoke_tool_json = self.find_special("<|content_invoke_tool_json|>", 200049);
+        self.is_o200k = (self.find_special("<|content_model_end_sampling|>", -1) >= 0);
+
         const ms: f64 = @as(f64, @floatFromInt(sys.monotonic_ns() - t0)) / 1e6;
-        sys.print("[tokenizer] loaded vocab={d} merges={d} specials={d} in {d:.1}ms\n", .{
-            self.vocab_map.count(), self.merges_map.count(), self.special_count, ms,
+        sys.print("[tokenizer] loaded vocab={d} merges={d} specials={d} mode={s} in {d:.1}ms\n", .{
+            self.vocab_map.count(), self.merges_map.count(), self.special_count, if (self.is_o200k) "o200k" else "qwen3", ms,
         });
         return self.vocab_map.count() > 0;
     }
@@ -417,7 +444,39 @@ pub const Tokenizer = struct {
             var end: usize = i + 1;
             const c = cps[i];
 
-            if (contraction_len(cps, i)) |clen| {
+            if (self.is_o200k) {
+                if (is_letter(c) or (!is_nl(c) and !is_digit(c) and i + 1 < n and is_letter(cps[i + 1]))) {
+                    var j = if (is_letter(c)) i else i + 1;
+                    while (j < n and is_upper_or_caseless(cps[j])) : (j += 1) {}
+                    while (j < n and is_lower_or_caseless(cps[j])) : (j += 1) {}
+                    if (contraction_len(cps, j)) |clen| j += clen;
+                    end = j;
+                } else if (is_digit(c)) {
+                    var j = i + 1;
+                    while (j < n and j < i + 3 and is_digit(cps[j])) : (j += 1) {}
+                    end = j;
+                } else if ((c == ' ' and i + 1 < n and is_punct(cps[i + 1])) or is_punct(c)) {
+                    var j = if (c == ' ') i + 1 else i;
+                    while (j < n and is_punct(cps[j])) : (j += 1) {}
+                    while (j < n and (is_nl(cps[j]) or cps[j] == '/')) : (j += 1) {}
+                    end = j;
+                } else if (is_space(c)) {
+                    var j = i;
+                    var last_nl: ?usize = null;
+                    while (j < n and is_space(cps[j])) : (j += 1) {
+                        if (is_nl(cps[j])) last_nl = j;
+                    }
+                    if (last_nl) |nl_idx| {
+                        end = nl_idx + 1;
+                    } else if (j == n) {
+                        end = j;
+                    } else if (j - i > 1) {
+                        end = j - 1;
+                    } else {
+                        end = i + 1;
+                    }
+                }
+            } else if (contraction_len(cps, i)) |clen| {
                 end = i + clen;
             } else if (is_letter(c) or (!is_nl(c) and !is_digit(c) and i + 1 < n and is_letter(cps[i + 1]))) {
                 var j = if (is_letter(c)) i else i + 1;
@@ -572,6 +631,19 @@ inline fn is_letter(cp: u32) bool {
         (cp >= 0x0370 and cp <= 0x052F) or (cp >= 0x0590 and cp <= 0x06FF) or
         (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0x3400 and cp <= 0x9FFF) or
         (cp >= 0xAC00 and cp <= 0xD7AF) or (cp >= 0xF900 and cp <= 0xFAFF);
+}
+
+inline fn is_upper_or_caseless(cp: u32) bool {
+    if (cp < 0x80) return cp >= 'A' and cp <= 'Z';
+    if (cp >= 0x00C0 and cp <= 0x00DE and cp != 0x00D7) return true;
+    if (cp >= 0x00DF and cp <= 0x00FF) return false;
+    return is_letter(cp);
+}
+
+inline fn is_lower_or_caseless(cp: u32) bool {
+    if (cp < 0x80) return cp >= 'a' and cp <= 'z';
+    if (cp >= 0x00C0 and cp <= 0x00DE and cp != 0x00D7) return false;
+    return is_letter(cp);
 }
 
 inline fn is_punct(cp: u32) bool {

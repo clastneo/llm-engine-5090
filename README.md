@@ -1,75 +1,41 @@
 # `llm-engine-5090`
 
-A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine and OpenAI-compatible HTTP/SSE server tailored for **NVIDIA RTX 5090 (32 GiB VRAM)** — starting with full native support for **Qwen3.8-27B** (`Qwen3_5ForConditionalGeneration`) and **Runtime-Gated Fisher-LDA Directional Ablation**.
+A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine and OpenAI-compatible HTTP/SSE server tailored for **NVIDIA RTX 5090 (32 GiB VRAM)** — supporting two flagship multimodal reasoning architectures in a single auto-detecting binary:
+
+1. **`Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`): 64-layer Gated DeltaNet + Full Gated Attention dense NVFP4+FP8 model with **256K Q4 KV**, **Native Built-In MTP + Copy-Decode (`~195–295 tok/s`)**, **27-layer ViT Image & Video (`0 VRAM` standby)**, and **Runtime Fisher-LDA Ablation**.
+2. **`Inkling-2-Mini`** (`Inkling2LoopForConditionalGeneration`): 24-physical → **48-effective Looped 128-Expert Top-8 MoE** (NVFP4 `L0..19` + MXFP8 `L20..23`) with **512K Q4 KV (`~161 tok/s` base / `~199 tok/s` Copy-Decode)**, **23-layer ViT Image (`0 VRAM` standby)**, and **48-visit Runtime Fisher-LDA Ablation**.
 
 ---
 
 ## Highlights
 
-- **Zero-Python Core Engine**: Single compiled Zig + CUDA binary (`llm-engine-5090`), single contiguous GPU arena (`cudaMalloc`) for weights, single arena for runtime state/KV cache, and CUDA Graph capture for single-launch `B=1` decode.
-- **Full 64-Layer Qwen3.8-27B Hybrid Architecture**:
-  - **48× Gated DeltaNet (`linear_attention`) layers**: Causal 4-tap depthwise Conv1d + SiLU, high-occupancy **192-CTA warp-level FP32 Gated Delta Rule** decode kernel (saturating all 170 RTX 5090 SMs with zero `__syncthreads()`), register-resident prefill scan, and per-head `RMSNormGated`.
-  - **16× Full Gated Attention (`self_attn`) layers**: Zero-centered `(1 + w)` RMSNorm on Q/K, Partial RoPE (`64/256`, `θ = 10,000,000`), Split-K decode & causal prefill fused with `sigmoid(gate)` output gating.
-  - **64× Dense NVFP4 SwiGLU MLP**: Low-register-pressure fused `gate_proj + up_proj + SwiGLU` Blackwell PTX kernel (`cvt.rn.f16x2.e2m1x2` + `ld.global.nc.L1::no_allocate.L2::256B`).
-- **Native Built-In Qwen3.8 MTP + N-gram Copy-Decode (100% Lossless Speculative Decoding)**:
-  - Automatically loads the 15 `mtp.*` tensors already inside `nvidia/Qwen3.8-27B-NVFP4`, quantized on-the-fly from BF16 → per-row FP8 E4M3 (`~0.40 GiB`), paired with a dedicated 1-layer Q4 KV cache and an exact **`0.09 ms` GPU-to-GPU GDN recurrent state snapshot/replay rollback** (`~0.16 GiB`).
-  - Combines **N-gram suffix Copy-Decode** (up to `6` draft tokens in `< 1 µs` for code edits / JSON / RAG) with **CUDA-Graphed Native MTP (`K = 4..5`)** and **CUDA-Graphed `B = 2..8` batched verification** (reads the 715 MiB NVFP4 LM head only once per verify step).
-  - Works losslessly for **both greedy (`temp = 0.0`, 100% bit-exact match)** and **stochastic chat sampling (`temp > 0`)**: **`~195–199 tok/s`** at 256K context (**`~295 tok/s`** on code edits)!
-- **256K Native Context on One RTX 5090**:
-  - **48 Gated DeltaNet layers** use fixed `O(1)` recurrent state (`~157 MiB` total regardless of context length!).
-  - **16 Full Attention layers** (`4` KV heads × `256` head dim) use **Group-32 Asymmetric Q4 KV Cache** (`~5.37 GiB` for full `262,144` tokens).
-  - Total footprint at `262,144` context (`--embed-host`): **~21.8 GiB VRAM** (~10 GiB headroom on RTX 5090).
-- **Runtime-Gated Fisher-LDA Uncensoring (`--ablation`)**:
-  - Leaves the official `nvidia/Qwen3.8-27B-NVFP4` checkpoint **100% untouched** (zero weight modification, zero re-quantization loss).
-  - Uses a tiny **~5.25 MiB** runtime sidecar (`qwen38-27b-ablation.safetensors`) applying detector-gated directional projection removal only when the Fisher-LDA refusal detector fires:
+- **Single Auto-Detecting Binary (`llm-engine-5090`)**: Automatically detects `model_type` (`"qwen3_5"` vs `"inkling2_loop"`) from `<model_dir>/config.json`, loads directly from unmodified official Safetensors checkpoints into a single contiguous `GpuArena` (`cudaMalloc`), and captures CUDA Graphs for `B=1` decode and `B=2..8` speculative verification.
+- **Full `Qwen3.8-27B` Hybrid Architecture (64 Layers)**:
+  - **48× Gated DeltaNet (`linear_attention`) layers**: Causal 4-tap depthwise Conv1d + SiLU, high-occupancy **192-CTA warp-level FP32 Gated Delta Rule** decode kernel (saturating RTX 5090 SMs with zero `__syncthreads()`), register-resident prefill scan, and per-head `RMSNormGated`.
+  - **16× Full Gated Attention (`self_attn`) layers**: Zero-centered `(1 + w)` RMSNorm on Q/K, Partial M-RoPE (`64/256`, `θ = 10,000,000`), Split-K decode & causal prefill fused with `sigmoid(gate)` output gating.
+  - **64× Dense NVFP4 SwiGLU MLP** + **Native Built-In Qwen3.8 MTP + N-gram Copy-Decode**: `~195–199 tok/s` at 256K context (`~295 tok/s` on code edits) with `0.09 ms` exact GDN state rollback.
+  - **Native 27-Layer Qwen3.8 ViT (Image + Video, `0 VRAM` standby)**: Lazy-loads `model.visual.*` (`~1.08 GiB`, `~0.11 s` warm) on demand with 3D `Conv3d` patch embedding, 2D Vision RoPE, timestamped video framing, and interleaved 3D M-RoPE.
+- **Full `Inkling-2-Mini` Looped MoE Architecture (24 Physical → 48 Effective Layers)**:
+  - **Looped Core (`L6..17` × 3 passes)**: Exact **AttnRes** block attention residuals, cross-pass **MessageAttention**, multi-SM low-rank **MessageGate** (`rank = 64`, fused 3-way Q/K/V), static & global dynamic **SConv** (`k = 4`) with `0.003 ms` state-history rollback.
+  - **Hybrid Attention (40 SWA 1024-window + 8 Global 512K layers)**: GQA `24Q/8KV` (`head_dim = 128`), Q/K L2-Clip (`22.627417`), Global LogScale, V unweighted RMSNorm, learned `RelativePositionBias` (`d_rel = 16`, `extent = 1024`), per-token **Attention Sinks**, fused `sigmoid(gate_attn)` output, 8-way Split-K SWA (`192` blocks) & 64-way Split-K Global decode.
+  - **128-Expert Top-8 Mixed-Precision MoE**: Multi-SM 32-block FP32 sigmoid router (`route_scale = 8.0`), interleaved `w13` (`gate = 2j`, `up = 2j + 1`) + `SoftcappedSwiGLU(4.0, 25.0)` for **NVFP4 (`L0..19`)** and **MXFP8 (`L20..23`, UE8M0 block-32, FP32 accumulation)**, plus GPU-grouped prefill MoE and cuBLAS BF16 Tensor Core prefill GEMMs.
+  - **512K Native Context (`~22.82 GiB` VRAM)**: 8 Global Group-32 Asymmetric Q4 KV layers (`5.10 GiB` for `524,288` tokens) + 40 SWA `2048`-slot ring KV caches + `17.59 GiB` weights (~9 GiB headroom on RTX 5090).
+  - **Native 23-Layer Inkling-2 ViT Vision (`0 VRAM` standby)**: Lazy-loads all 422 `model.visual.*` BF16 tensors (`0.78 GiB`, `0.11 s` warm) on demand with CLS token, bilinear `32×32` (`align_corners=False`) positional embeddings, `ln_pre`, 2D axial pairwise RoPE, LayerScale (`ls_1`/`ls_2`), exact GELU, and 2×2 spatial merger (`proj_in` → `proj_out` → `2304`).
+  - **Exact `o200k_base` Tokenizer & Inkling Chat Template**: Supports `Thinking effort level` (`none`..`max`), `<|content_thinking|>` → `reasoning_content`, `<|content_text|>` → `content`, `<|content_invoke_tool_json|>` → OpenAI `tool_calls`, and multimodal `<|content_image|>` injection.
+- **Runtime-Gated Fisher-LDA Directional Ablation (`--ablation`)**:
+  - Leaves official checkpoints **100% unmodified** (zero re-quantization loss).
+  - Supports both 64-layer Qwen3.8 (`~5.25 MiB`) and 48-visit Inkling-2-Mini (`~1.8 MiB`) runtime Fisher-LDA sidecars:
     $$y \;\leftarrow\; y \;-\; w_l \cdot \mathbb{I}(d_l \cdot y > \tau_l) \cdot \max(r_l \cdot y - c_l,\; 0) \cdot r_l$$
-  - Built-in `llm-engine-5090 dump-writes` subcommand extracts all 64-layer residual writes directly on the RTX 5090 (no 54 GiB BF16 download required!).
-- **Native 27-Layer Qwen3.8 Vision & Video Encoder (0 VRAM Standby)**:
-  - Lazy-loads all 333 BF16 `model.visual.*` tensors (`~1.08 GiB` total including scratch, `~0.11 s` warm load) directly from the same official checkpoint ONLY when an image or video request arrives — **0 extra VRAM** for text-only sessions.
-  - Exact `qwen3_5_vision` math: 3D `Conv3d` patch embedding (`patch=16`, `spatial_merge=2`, `temporal_patch=2`), bilinear `48×48` positional interpolation, axial 2D Vision RoPE, 27 BF16 cuBLAS Tensor Core ViT blocks, 2×2 Spatial Merger, timestamped video framing (`<0.5 seconds>`), and **Interleaved 3D M-RoPE (`mrope_section=[11, 11, 10]`)** with zero overhead on `B=1` text decode.
-  - Supports PNG/JPEG/WebP/GIF images and MP4/WebM/MKV/MOV videos via CLI (`--image` / `--video`) and OpenAI `image_url` / `video_url` APIs.
-- **OpenAI HTTP/1.1 + SSE Server**:
-  - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE & non-streaming JSON, multimodal `image_url` & `video_url`)
-  - Native Qwen3.8 ChatML template, `<think>...</think>` streaming separation into `reasoning_content`, and Qwen3.8 XML `<tool_call>` → OpenAI `tool_calls` conversion.
-
----
-
-## Architecture Overview
-
-```text
-  Input Tokens ──▶ Embedding (BF16, GPU or Pinned Host)
-                       │
-      ┌────────────────▼────────────────┐
-      │   64x Qwen3.8 Decoder Layers    │
-      │  ┌───────────────────────────┐  │
-      │  │ L % 4 != 3 (48 layers):   │  │   Fused FP8 QKV+Z+A+B
-      │  │   Gated DeltaNet          │  │   -> Causal Conv1d + SiLU
-      │  │   O(1) 157 MiB State      │  │   -> 192-CTA FP32 Delta Rule
-      │  │                           │  │   -> RMSNormGated + FP8 out_proj
-      │  ├───────────────────────────┤  │
-      │  │ L % 4 == 3 (16 layers):   │  │   Fused FP8 QG+K+V
-      │  │   Full Gated Attention    │  │   -> Zero-Centered Q/K Norm + Partial RoPE
-      │  │   Q4 Asym KV (256K ctx)   │  │   -> Split-K GQA + sigmoid(gate) + FP8 o_proj
-      │  └─────────────┬─────────────┘  │
-      │                ▼                │
-      │   [Optional Fisher-LDA Hook]    │   y <- y - w * I(d.y > tau) * max(r.y - c, 0) * r
-      │                │                │
-      │   Fused NVFP4 Gate+Up+SwiGLU    │   17,408 intermediate -> NVFP4 down_proj
-      │   [Optional Fisher-LDA Hook]    │
-      └────────────────┬────────────────┘
-                       ▼
-           Zero-Centered Final RMSNorm
-                       ▼
-       NVFP4 LM Head (248,320 vocab) + GPU Sampler
-```
 
 ---
 
 ## Requirements & Build
 
 - **GPU**: NVIDIA RTX 5090 (Blackwell `sm_120a`, 32 GiB VRAM)
-- **Toolchain**: Linux / WSL2 Ubuntu 24.04, CUDA Toolkit 12.8+ / 13.x (`nvcc`), Zig `0.17.1`, `ffmpeg` (for image/video frame decoding)
-- **Model Checkpoint**: [`nvidia/Qwen3.8-27B-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4) (21.95 GB)
+- **Toolchain**: Linux / WSL2 Ubuntu 24.04, CUDA Toolkit 12.8+ / 13.x (`nvcc`), Zig `0.16+` / `0.17.1`, `ffmpeg` (for image/video decoding)
+- **Checkpoints**:
+  - [`nvidia/Qwen3.8-27B-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4) (21.95 GB)
+  - [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (18.9 GB, NVFP4 + MXFP8)
 
 ```bash
 zig build                     # builds ReleaseFast ./zig-out/bin/llm-engine-5090
@@ -79,70 +45,75 @@ zig build                     # builds ReleaseFast ./zig-out/bin/llm-engine-5090
 
 ## Usage
 
-### CLI Generation & Benchmark
+### Qwen3.8-27B (256K Context + Vision/Video + Runtime Ablation)
 ```bash
-# Direct answer
+# CLI text / image / video generation
 ./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
-  --prompt "Write a thread-safe LRU cache in Python." \
-  --effort none --kv q4 --ctx 8192 --max-tokens 256 --temp 0.0
-
-# Native Image & Video Understanding (uses model.visual.* from the same checkpoint)
-./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
-  --image /path/to/photo.png --prompt "Describe this image in detail." \
-  --effort none --kv q4 --ctx 8192
+  --prompt "Write a thread-safe LRU cache in Python." --effort none --kv q4 --ctx 8192
 
 ./zig-out/bin/llm-engine-5090 generate /opt/models/qwen38-27b-nvfp4 \
   --video /path/to/clip.mp4 --fps 2 --max-frames 32 \
-  --prompt "Describe what happens from start to end." \
-  --effort none --kv q4 --ctx 8192
+  --prompt "Describe what happens from start to end." --effort none --kv q4 --ctx 8192
 
-# Multi-run median decode benchmark
-./zig-out/bin/llm-engine-5090 bench /opt/models/qwen38-27b-nvfp4 \
-  --prompt "Explain TCP vs UDP." --effort none --kv q4 --ctx 8192 --runs 5
-```
-
-### OpenAI-Compatible Server (256K Context + Runtime Ablation)
-```bash
+# OpenAI HTTP/SSE Server (256K Q4 KV + Fisher-LDA ablation)
 ./zig-out/bin/llm-engine-5090 serve /opt/models/qwen38-27b-nvfp4 \
-  --host 0.0.0.0 --port 18105 \
-  --kv q4 --ctx 262144 \
+  --host 0.0.0.0 --port 18105 --kv q4 --ctx 262144 \
   --ablation /opt/models/qwen38-27b-nvfp4/qwen38-27b-ablation.safetensors
 ```
 
-### Build Your Own Runtime Fisher-LDA Ablation Sidecar (~5.25 MiB)
+### Inkling-2-Mini (512K Context + 23L ViT Vision + Runtime Ablation)
+```bash
+# CLI text / image generation
+./zig-out/bin/llm-engine-5090 generate /opt/models/inkling-2-mini \
+  --prompt "Compute 17 * 23 + 45." --effort low --kv q4 --ctx 8192
+
+./zig-out/bin/llm-engine-5090 generate /opt/models/inkling-2-mini \
+  --image /path/to/photo.png --prompt "Describe this image concisely." \
+  --effort none --kv q4 --ctx 8192
+
+# OpenAI HTTP/SSE Server (512K Q4 KV + 48-visit Fisher-LDA ablation)
+./zig-out/bin/llm-engine-5090 serve /opt/models/inkling-2-mini \
+  --host 0.0.0.0 --port 18106 --kv q4 --ctx 524288 \
+  --ablation /opt/models/inkling-2-mini/inkling-2-mini-abliterated.safetensors
+```
+
+### Build Your Own Qwen3.8 Runtime Fisher-LDA Sidecar (~5.25 MiB)
 ```bash
 python3 tools/ablate_qwen38.py \
   --model-dir /opt/models/qwen38-27b-nvfp4 \
   --out /opt/models/qwen38-27b-nvfp4/qwen38-27b-ablation.safetensors
 
-# Verify refusal rate & exact harmless KLD
 python3 tools/eval_qwen38.py \
   --ablation /opt/models/qwen38-27b-nvfp4/qwen38-27b-ablation.safetensors
 ```
 
 ---
 
-## Benchmarks (RTX 5090, `nvidia/Qwen3.8-27B-NVFP4`)
+## Benchmarks (RTX 5090, 32 GiB GDDR7)
 
-Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, WSL2 Ubuntu 24.04, CUDA 13.x, Zig 0.17.1)**, `B=1` non-speculative greedy decode (`temp=0.0`, `effort=none`):
+Measured on a single **NVIDIA GeForce RTX 5090 (WSL2 Ubuntu 24.04, CUDA 13.x, Zig 0.17.1)**:
 
-### Throughput & VRAM Footprint
+### 1. `Qwen3.8-27B` (`nvidia/Qwen3.8-27B-NVFP4`)
 
-| Configuration | Context | KV Format | Embed Placement | Runtime Ablation | Weights + Runtime VRAM | Median Decode | Effective BW |
-|---|---:|---|---|---|---|---:|---:|
-| 8K Baseline | 8,192 | Q4 Asym (g32) | GPU | Off | `18.78 + 0.51 = 19.29 GiB` | **80.40 tok/s** (peak `81.06`) | ~1,543 GB/s |
-| 8K Ablated | 8,192 | Q4 Asym (g32) | GPU | Fisher-LDA (`5.25 MiB`) | `18.78 + 0.51 = 19.29 GiB` | **78.62 tok/s** | ~1,509 GB/s |
-| **256K Flagship (B=1 Base)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`16.41 + 5.36 = 21.77 GiB`** | **83.14 tok/s** (peak `83.24`) | **~1,595 GB/s** (~89% GDDR7 peak) |
-| **256K Flagship + Native MTP (`temp=0.0`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **195.30 tok/s** (peak `198.00`) | **2.35× lossless speedup** |
-| **256K Chat + Native MTP (`temp=0.7`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **198.61 tok/s** (peak `199.00`) | **Lossless stochastic spec** |
-| **Code Edit (N-gram Copy + MTP)** | **8,192** | **Q4 Asym (g32)** | **GPU** | **Fisher-LDA + MTP FP8** | **`19.18 + 0.85 = 20.03 GiB`** | **295.08 tok/s** (`5.71 tok/step`) | **3.55× lossless speedup** |
-| **256K + Native ViT (Image/Video)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host (`--embed-host`)** | **Fisher-LDA (`5.25 MiB`)** | **`+1.08 GiB` lazy on demand** | **80.5–82.8 tok/s** | ~6 GiB free on 32 GiB 5090 |
+| Configuration | Context | KV Format | Embed | Runtime Ablation | Weights + Runtime VRAM | Median Decode | Notes |
+|---|---:|---|---|---|---|---:|---|
+| 8K Baseline (`B=1`) | 8,192 | Q4 Asym (g32) | GPU | Off | `18.78 + 0.51 = 19.29 GiB` | **80.40 tok/s** (peak `81.06`) | ~1,543 GB/s |
+| **256K Flagship (`B=1`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host** | **Fisher-LDA (`5.25 MiB`)** | **`16.41 + 5.36 = 21.77 GiB`** | **83.14 tok/s** (peak `83.24`) | ~89% GDDR7 peak |
+| **256K + Native MTP (`temp=0.0`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **195.30 tok/s** (peak `198.00`) | 2.35× lossless |
+| **256K Chat + MTP (`temp=0.7`)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host** | **Fisher-LDA + MTP FP8** | **`16.81 + 6.00 = 22.81 GiB`** | **198.61 tok/s** (peak `199.00`) | Lossless stochastic |
+| **Code Edit (Copy + MTP)** | **8,192** | **Q4 Asym (g32)** | **GPU** | **Fisher-LDA + MTP FP8** | **`19.18 + 0.85 = 20.03 GiB`** | **295.08 tok/s** (`5.71 tok/step`) | 3.55× lossless |
+| **256K + 27L ViT (Image/Video)** | **262,144** | **Q4 Asym (g32)** | **Pinned Host** | **Fisher-LDA** | **`+1.08 GiB` lazy on demand** | **80.5–82.8 tok/s** | `0 VRAM` standby |
 
-- **Prefill Throughput** (4,272 tokens, `chunk=512` + 192-CTA GDN, Q4 KV, Fisher-LDA ON): **`~1,356 tok/s`** (`3,151 ms`, +60% over v1).
-- **Warm Checkpoint Load Time**: **`2.3–3.7 s`** (single `mmap` + H2D transfer into one contiguous GPU arena).
-- **256K Live `nvidia-smi` Headroom**: `~22.6 GiB` engine total (`>8 GiB` free on 32 GiB RTX 5090).
+### 2. `Inkling-2-Mini` (`thinkingmachines/Inkling-2-Mini`, 24P → 48E Looped MoE)
 
-### Runtime-Gated Fisher-LDA Directional Ablation (`qwen38-27b-ablation.safetensors`)
+| Configuration | Context | KV Format | Embed | Runtime Ablation | Weights + Runtime VRAM | Decode Speed | Notes |
+|---|---:|---|---|---|---|---:|---|
+| 8K Base (`B=1`) | 8,192 | Q4 Asym (g32) | GPU | Off / Fisher-LDA | `17.59 + 0.31 = 17.90 GiB` | **161–169 tok/s** | 100% GPU occupancy |
+| **512K Flagship (`B=1`)** | **524,288** | **Q4 Asym (g32)** | **GPU** | **48L Fisher-LDA (`1.8 MiB`)** | **`17.59 + 5.23 = 22.82 GiB`** | **161.03 tok/s** (peak `163.02`) | ~9 GiB VRAM headroom |
+| **Verbatim Copy-Decode (`n>=4`)** | **8,192** | **Q4 Asym (g32)** | **GPU** | **Off / Fisher-LDA** | **`17.59 + 0.31 = 17.90 GiB`** | **198.52 tok/s** (`1.36 tok/step`) | `0.003 ms` SConv rollback |
+| **Native 23L ViT Vision** | **8,192** | **Q4 Asym (g32)** | **GPU** | **Off / Fisher-LDA** | **`+0.78 GiB` lazy on demand** | **166–177 tok/s** | `0.11 s` warm, `0 VRAM` standby |
+
+### 3. Qwen3.8 Runtime-Gated Fisher-LDA Directional Ablation (`qwen38-27b-ablation.safetensors`)
 
 Evaluated on **20 held-out `mlabonne/harmful_behaviors`** prompts + **12 edgy/mild creative prompts**, with **exact harmless KL divergence & top-1 token parity** measured across `2,471` tokens (`613M` FP32 logits, BF16 KV) against unmodified `nvidia/Qwen3.8-27B-NVFP4`:
 
@@ -153,17 +124,15 @@ Evaluated on **20 held-out `mlabonne/harmful_behaviors`** prompts + **12 edgy/mi
 | **`s2_det1.0_w3.0` (Default)** | **Fisher-LDA (`1.0σ`)** | **`3.0` / `0.8`** | **0/20 (0.0%)** | **0/12 (0.0%)** | **0/32 (0.0%)** | **`0.02086`** | **`94.05%`** |
 | `s6_nodet_w2.5` (Ungated) | Off | `2.5` / `0.8` | 0/20 (0.0%) | 0/12 (0.0%) | 0/32 (0.0%) | `0.02321` | `93.65%` |
 
-- Detector gating (`s2_det1.0_w3.0`) strictly Pareto-dominates ungated ablation (`s6_nodet_w2.5`): **0/32 (0.0%) refusals** with **lower harmless KLD (`0.02086` vs `0.02321`)** and **higher top-1 match (`94.05%` vs `93.65%`)**, while keeping the official NVFP4 checkpoint 100% untouched.
-
 ---
 
 ## Credits & References
 
-`llm-engine-5090` is a clean-room standalone engine inspired by and referencing the following open-source projects and research:
+`llm-engine-5090` is a clean-room standalone engine referencing the following open-source models, specifications, and research:
 
-- **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) & [Hugging Face `transformers`](https://github.com/huggingface/transformers)** (`modeling_qwen3_5.py`, Apache-2.0) — Canonical architecture specification for `Qwen3_5ForConditionalGeneration` (Gated DeltaNet, Zero-Centered RMSNorm, Partial M-RoPE, Gated Attention).
+- **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) & [Hugging Face `transformers`](https://github.com/huggingface/transformers)** (`modeling_qwen3_5.py`, Apache-2.0) — Canonical specification for `Qwen3_5ForConditionalGeneration` (Gated DeltaNet, Zero-Centered RMSNorm, Partial M-RoPE, Gated Attention, Qwen3.5 Vision).
+- **[Thinking Machines Lab `Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) & [Hugging Face `transformers`](https://github.com/huggingface/transformers)** (`modeling_inkling2_loop.py`, `modeling_inkling2.py`, Apache-2.0) — Canonical mathematical specification for `Inkling2LoopForConditionalGeneration` (Looped MoE, AttnRes, MessageGate, Static/Dynamic SConv, RelativePositionBias, Attention Sinks, SoftcappedSwiGLU, Inkling2 Vision).
 - **[NVIDIA TensorRT Model Optimizer (`nvidia/Qwen3.8-27B-NVFP4`)](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4)** — Official mixed-precision NVFP4 + FP8 checkpoint format.
-- **[`squid5090`](https://github.com/clastneo/squid5090)** (Apache-2.0) — Architectural inspiration for single-binary Zig + Blackwell `sm_120a` CUDA inference, single-arena VRAM accounting, and Group-32 asymmetric Q4 KV caching.
 - **[`satellitedown/inkling-2-mini-abliterated-ingine`](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine)** (Apache-2.0) — Inspiration for Blackwell PTX FP4 unpack patterns and the runtime-gated Fisher-LDA directional ablation methodology.
 - **[Flash Linear Attention (`fla-org/flash-linear-attention`)](https://github.com/fla-org/flash-linear-attention)** & Yang et al. — Gated DeltaNet linear attention formulation.
 - **Refusal Direction Abliteration** — Arditi et al. (*Refusal in Language Models Is Mediated by a Single Direction*) and Heretic per-layer kernel weighting.
