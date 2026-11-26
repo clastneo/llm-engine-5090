@@ -80,6 +80,43 @@ struct SampleConfig {
     uint64_t seed;
 };
 
+struct Ink2DsparkLayerWeights {
+    int32_t is_local = 0;
+    void* input_norm = nullptr;   // BF16 [2304]
+    void* post_norm = nullptr;    // BF16 [2304]
+    void* dflare_norm = nullptr;  // BF16 [2304]
+    void* q_norm = nullptr;       // BF16 [128]
+    void* k_norm = nullptr;       // BF16 [128]
+    void* k_norm_ctx = nullptr;   // BF16 [128]
+    LinearWeight w_qkv{};         // NVFP4 [5120, 2304]
+    LinearWeight w_o{};           // NVFP4 [2304, 3072]
+    LinearWeight w_gu{};          // NVFP4 [18432, 2304]
+    LinearWeight w_down{};        // NVFP4 [2304, 9216]
+    LinearWeight w_kv_ctx{};      // NVFP4 [2048, 2304]
+};
+
+struct Ink2DsparkWeights {
+    int32_t loaded = 0;
+    int32_t draft_vocab_size = 0;
+    float* fuse_alpha = nullptr;        // F32 [16]
+    void* mask_embed = nullptr;         // BF16 [2304]
+    void* norm_w = nullptr;             // BF16 [2304]
+    void* markov_dflare_norm = nullptr; // BF16 [2304]
+    void* markov_w1 = nullptr;          // BF16 [201024, 256]
+    void* rnn_bias = nullptr;           // BF16 [768]
+    void* rnn_w_sp = nullptr;           // BF16 [768, 512]
+    void* rnn_w_h = nullptr;            // BF16 [768, 2304]
+    void* rnn_w_f = nullptr;            // BF16 [768, 2304]
+    void* hidden_out_w = nullptr;       // BF16 [2304, 256]
+    void* hidden_out_b = nullptr;       // BF16 [2304]
+    LinearWeight unembed_draft{};       // NVFP4 [Vd, 2304]
+    LinearWeight fold_w{};              // NVFP4 [Vd, 256]
+    float* fold_b = nullptr;            // F32 [Vd]
+    int32_t* draft_vocab_ids = nullptr; // optional [Vd] -> real vocab ID
+    int32_t* inv_draft_vocab_ids = nullptr; // optional [200058] -> draft idx or -1
+    Ink2DsparkLayerWeights layers[3]{};
+};
+
 constexpr bool is_full_attn_layer(int layer_idx) {
     return (layer_idx % FULL_ATTN_INTERVAL) == (FULL_ATTN_INTERVAL - 1);
 }

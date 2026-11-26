@@ -7,20 +7,40 @@ pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
 pub const O_CREAT: c_int = 0o100;
 pub const O_TRUNC: c_int = 0o1000;
+pub const SEEK_SET: c_int = 0;
 pub const SEEK_END: c_int = 2;
 pub const PROT_READ: c_int = 1;
 pub const MAP_PRIVATE: c_int = 2;
 pub const MAP_FAILED_ADDR: usize = std.math.maxInt(usize);
+pub const POSIX_FADV_DONTNEED: c_int = 4;
 pub const EINTR: c_int = 4;
 
 pub const AF_INET: c_int = 2;
 pub const SOCK_STREAM: c_int = 1;
+pub const IPPROTO_TCP: c_int = 6;
+pub const TCP_NODELAY: c_int = 1;
 pub const SOL_SOCKET: c_int = 1;
 pub const SO_REUSEADDR: c_int = 2;
+pub const SO_RCVTIMEO: c_int = 20;
+pub const SO_SNDTIMEO: c_int = 21;
+pub const POLLIN: i16 = 0x0001;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
 pub const SIGINT: c_int = 2;
 pub const SIGPIPE: c_int = 13;
 pub const SIGTERM: c_int = 15;
 pub const SIG_IGN: usize = 1;
+
+pub const Timeval = extern struct {
+    tv_sec: i64 = 0,
+    tv_usec: i64 = 0,
+};
+
+pub const PollFd = extern struct {
+    fd: c_int = -1,
+    events: i16 = 0,
+    revents: i16 = 0,
+};
 
 pub const SockaddrIn = extern struct {
     sin_family: u16 = AF_INET,
@@ -29,11 +49,34 @@ pub const SockaddrIn = extern struct {
     sin_zero: [8]u8 = @splat(0),
 };
 
-const Timespec = extern struct {
+pub const Timespec = extern struct {
     tv_sec: i64,
     tv_nsec: i64,
 };
-const CLOCK_MONOTONIC: c_int = 1;
+pub const CLOCK_REALTIME: c_int = 0;
+pub const CLOCK_MONOTONIC: c_int = 1;
+
+// ABI-safe opaque POSIX thread/mutex/cond storage (glibc x86_64: mutex=40B, cond=48B)
+pub const PthreadT = usize;
+pub const PthreadMutex = extern struct {
+    raw: [64]u8 align(8) = @splat(0),
+};
+pub const PthreadCond = extern struct {
+    raw: [64]u8 align(8) = @splat(0),
+};
+
+pub extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) c_int;
+pub extern "c" fn pthread_join(thread: PthreadT, retval: ?*?*anyopaque) c_int;
+pub extern "c" fn pthread_mutex_init(mutex: *PthreadMutex, attr: ?*const anyopaque) c_int;
+pub extern "c" fn pthread_mutex_destroy(mutex: *PthreadMutex) c_int;
+pub extern "c" fn pthread_mutex_lock(mutex: *PthreadMutex) c_int;
+pub extern "c" fn pthread_mutex_unlock(mutex: *PthreadMutex) c_int;
+pub extern "c" fn pthread_cond_init(cond: *PthreadCond, attr: ?*const anyopaque) c_int;
+pub extern "c" fn pthread_cond_destroy(cond: *PthreadCond) c_int;
+pub extern "c" fn pthread_cond_signal(cond: *PthreadCond) c_int;
+pub extern "c" fn pthread_cond_broadcast(cond: *PthreadCond) c_int;
+pub extern "c" fn pthread_cond_timedwait(cond: *PthreadCond, mutex: *PthreadMutex, abstime: *const Timespec) c_int;
+pub extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 
 pub extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 pub extern "c" fn close(fd: c_int) c_int;
@@ -42,6 +85,7 @@ pub extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 pub extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
 pub extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) *anyopaque;
 pub extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+pub extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
 pub extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
 pub extern "c" fn free(ptr: ?*anyopaque) void;
 pub extern "c" fn socket(domain: c_int, kind: c_int, proto: c_int) c_int;
@@ -49,14 +93,21 @@ pub extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *c
 pub extern "c" fn bind(fd: c_int, addr: *const SockaddrIn, addrlen: u32) c_int;
 pub extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
 pub extern "c" fn accept(fd: c_int, addr: ?*SockaddrIn, addrlen: ?*u32) c_int;
+pub extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout_ms: c_int) c_int;
 pub extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *u32) c_int;
 pub extern "c" fn signal(sig: c_int, handler: usize) usize;
+pub extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 pub extern "c" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 pub extern "c" fn pclose(fp: *anyopaque) c_int;
 pub extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, fp: *anyopaque) usize;
 pub extern "c" fn unlink(path: [*:0]const u8) c_int;
-extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn __errno_location() *c_int;
+
+pub fn epoch_seconds() i64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec;
+}
 
 pub fn get_errno() c_int {
     return __errno_location().*;

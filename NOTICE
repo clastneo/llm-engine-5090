@@ -8,11 +8,15 @@ You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2
 Credits & Upstream References:
 - Qwen3.5 / Qwen3.8 architecture, Vision & Gated DeltaNet reference math:
   Qwen Team & Hugging Face Transformers (`modeling_qwen3_5.py`, Apache-2.0)
-- Inkling-2-Mini (Inkling2Loop) Looped MoE, AttnRes, MessageGate, SConv & Vision reference math:
+- Inkling-2-Mini (Inkling2Loop) Looped MoE, AttnRes, MessageGate, SConv, DSpark & Vision reference math:
   Thinking Machines Lab & Hugging Face Transformers (`modeling_inkling2_loop.py`, `modeling_inkling2.py`, Apache-2.0)
 - NVFP4 + FP8 / MXFP8 mixed-precision checkpoint formats:
   NVIDIA TensorRT Model Optimizer (`nvidia/Qwen3.8-27B-NVFP4`) & Thinking Machines Lab (`Inkling-2-Mini`)
-- Blackwell PTX FP4 unpack patterns & runtime-gated Fisher-LDA directional ablation methodology inspired by:
-  satellitedown/inkling-2-mini-abliterated-ingine (Apache-2.0)
+- Blackwell PTX FP4 unpack patterns, DSpark 3-layer folded Markov drafter, Blackwell TC MMA / PDL scheduling,
+  Inkling-2-Mini OpenAI tool-calling template normalization, and runtime-gated Fisher-LDA ablation methodology
+  adapted from / inspired by:
+  squid5090 & satellitedown/inkling-2-mini-abliterated-ingine (Apache-2.0)
+- Exact Speculative Rejection Sampling:
+  Leviathan et al. (2023) & Chen et al. (2023)
 - Gated DeltaNet linear attention formulation:
   Flash Linear Attention (FLA) / Yang et al.

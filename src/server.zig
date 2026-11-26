@@ -1,9 +1,11 @@
-﻿// Zero-Malloc-Per-Request OpenAI HTTP/1.1 + SSE Server for llm-engine-5090.
+﻿// Zero-Malloc-Per-Request OpenAI HTTP/1.1 + SSE Server for Qwen3.8-27B (Qwen3_5ForConditionalGeneration).
 // Supports:
-// - /health, /v1/models, /v1/chat/completions (streaming SSE & non-streaming JSON)
+// - /health, /v1/models, /v1/chat/completions, /v1/completions (streaming SSE & non-streaming JSON)
 // - Native Qwen3.8 ChatML template (<|im_start|>/<|im_end|>) + reasoning_effort (none/low/medium/high/xhigh)
 // - Native <think>...</think> split into OpenAI `reasoning_content` vs `content`
 // - Native Qwen3.8 XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call> -> OpenAI tool_calls
+// - Reconstructs prior assistant.tool_calls in multi-turn conversations + flushes tool_call on EOS
+// - Direct in-process dispatch hooks (Buffers, handle_chat_body, handle_completions_body) for router.zig
 
 const std = @import("std");
 const qe = @import("engine.zig");
@@ -19,7 +21,7 @@ const reasoning_buf_bytes: usize = 8 * 1024 * 1024;
 const scratch_str_bytes: usize = 16 * 1024 * 1024;
 const sse_buf_bytes: usize = 65536;
 const prompt_tokens_max: usize = 262_144;
-const tool_calls_max: usize = 16;
+const tool_calls_max: usize = 32;
 
 var g_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var g_lfd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
@@ -51,7 +53,7 @@ const ToolRec = struct {
     args_len: usize = 0,
 };
 
-const Buffers = struct {
+pub const Buffers = struct {
     req: []u8,
     render: []u8,
     resp: []u8,
@@ -64,15 +66,15 @@ const Buffers = struct {
     prompt_ids: []i32,
     tok_scratch: tokenizer_mod.TokenizerScratch,
 
-    fn init() Buffers {
+    pub fn init() Buffers {
         return .{
             .req = sys.alloc_zeroed(u8, req_buf_bytes),
             .render = sys.alloc_zeroed(u8, render_buf_bytes),
             .resp = sys.alloc_zeroed(u8, resp_buf_bytes),
             .content = sys.alloc_zeroed(u8, content_buf_bytes),
             .reasoning = sys.alloc_zeroed(u8, reasoning_buf_bytes),
-            .tool_raw = sys.alloc_zeroed(u8, 65536),
-            .tool_store = sys.alloc_zeroed(u8, 131072),
+            .tool_raw = sys.alloc_zeroed(u8, 256 * 1024),
+            .tool_store = sys.alloc_zeroed(u8, 512 * 1024),
             .scratch = sys.alloc_zeroed(u8, scratch_str_bytes),
             .sse = sys.alloc_zeroed(u8, sse_buf_bytes),
             .prompt_ids = sys.alloc_zeroed(i32, prompt_tokens_max),
@@ -80,7 +82,7 @@ const Buffers = struct {
         };
     }
 
-    fn deinit(self: *Buffers) void {
+    pub fn deinit(self: *Buffers) void {
         sys.free_slice(u8, self.req);
         sys.free_slice(u8, self.render);
         sys.free_slice(u8, self.resp);
@@ -128,8 +130,20 @@ const QwenStreamParser = struct {
         };
     }
 
+    fn flush(self: *QwenStreamParser) void {
+        if (self.in_tool and self.tool_raw_w.len > 0) {
+            self.parse_qwen_tool_call();
+            self.tool_raw_w.reset();
+        }
+        self.in_tool = false;
+        self.pending_utf8_len = 0;
+    }
+
     fn feed(self: *QwenStreamParser, token_id: i32) Delta {
-        if (token_id == self.tok.id_im_end or token_id == self.tok.id_endoftext) return .{};
+        if (token_id == self.tok.id_im_end or token_id == self.tok.id_endoftext) {
+            self.flush();
+            return .{};
+        }
         if (self.raw_thinking) {
             return self.push_utf8(self.tok.decode_token_bytes(token_id, false), false);
         }
@@ -205,7 +219,7 @@ const QwenStreamParser = struct {
         const raw = trim_ws(self.tool_raw_w.slice());
         if (raw.len == 0) return;
 
-        var args_buf: [16384]u8 = undefined;
+        var args_buf: [65536]u8 = undefined;
         var aw = sys.BufWriter.init(&args_buf);
 
         if (std.mem.indexOf(u8, raw, "<function=")) |fstart| {
@@ -308,16 +322,21 @@ pub fn run_qwen_openai_server(
     defer bufs.deinit();
 
     sys.print(
-        "[qwen38-server] Listening on http://{s}:{d} (model='{s}', ctx={d}, temp={d:.2})\n",
-        .{ cfg.host, cfg.port, cfg.model_name, cfg.context_tokens_max, cfg.default_temperature },
+        "[qwen38-server] Listening on http://{s}:{d} (model='{s}', ctx={d}, kv={s}, temp={d:.2})\n",
+        .{ cfg.host, cfg.port, cfg.model_name, cfg.context_tokens_max, engine.kv_format.name(), cfg.default_temperature },
     );
 
+    const sock_timeout: sys.Timeval = .{ .tv_sec = 30, .tv_usec = 0 };
     while (!g_stop.load(.acquire)) {
         const cfd = sys.accept(lfd, null, null);
         if (cfd < 0) {
             if (g_stop.load(.acquire)) break;
             continue;
         }
+        var nodelay: i32 = 1;
+        _ = sys.setsockopt(cfd, sys.IPPROTO_TCP, sys.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
+        _ = sys.setsockopt(cfd, sys.SOL_SOCKET, sys.SO_RCVTIMEO, @ptrCast(&sock_timeout), @sizeOf(sys.Timeval));
+        _ = sys.setsockopt(cfd, sys.SOL_SOCKET, sys.SO_SNDTIMEO, @ptrCast(&sock_timeout), @sizeOf(sys.Timeval));
         handle_client(cfd, engine, tokenizer, vision, cfg, &bufs);
         _ = sys.close(cfd);
     }
@@ -350,7 +369,7 @@ fn handle_client(
         send_http(cfd, "204 No Content", "text/plain", "");
         return;
     }
-    if (std.mem.eql(u8, path, "/health")) {
+    if (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/")) {
         send_http(cfd, "200 OK", "application/json", "{\"status\":\"ok\",\"engine\":\"llm-engine-5090\"}");
         return;
     }
@@ -358,22 +377,37 @@ fn handle_client(
         var w = sys.BufWriter.init(bufs.resp);
         _ = w.put_slice("{\"object\":\"list\",\"data\":[{\"id\":");
         _ = w.put_json_str(cfg.model_name);
-        _ = w.put_slice(",\"object\":\"model\",\"owned_by\":\"llm-engine-5090\"}]}");
+        _ = w.put_fmt(",\"object\":\"model\",\"owned_by\":\"llm-engine-5090\",\"context_length\":{d}}}]}}", .{cfg.context_tokens_max});
         send_http(cfd, "200 OK", "application/json", w.slice());
         return;
     }
-    if (!std.mem.eql(u8, method, "POST") or (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions"))) {
-        send_http(cfd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"Not found\"}}");
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/chat/completions"))) {
+        handle_chat_body(cfd, body, engine, tokenizer, vision, cfg, bufs);
         return;
     }
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/completions") or std.mem.eql(u8, path, "/completions"))) {
+        handle_completions_body(cfd, body, engine, tokenizer, cfg, bufs);
+        return;
+    }
+    send_http(cfd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"Not found\"}}");
+}
 
+pub fn handle_chat_body(
+    cfd: i32,
+    body: []const u8,
+    engine: *qe.Qwen38Engine,
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    vision: ?*vision_mod.Qwen38Vision,
+    cfg: QwenServerConfig,
+    bufs: *Buffers,
+) void {
     const messages_raw = extract_raw_field(body, "messages") orelse {
         send_http(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"Missing messages\"}}");
         return;
     };
     const tools_raw = extract_raw_field(body, "tools");
     const stream_req = extract_bool_field(body, "stream") orelse false;
-    const max_tokens_req: u32 = @intCast(@max(1, @min(32768, extract_i64_field(body, "max_completion_tokens") orelse extract_i64_field(body, "max_tokens") orelse 2048)));
+    var max_tokens_req: u32 = @intCast(@max(1, @min(131072, extract_i64_field(body, "max_completion_tokens") orelse extract_i64_field(body, "max_tokens") orelse 32768)));
     const temp: f32 = extract_f32_field(body, "temperature") orelse cfg.default_temperature;
     const top_p: f32 = extract_f32_field(body, "top_p") orelse cfg.default_top_p;
     const top_k: i32 = @intCast(extract_i64_field(body, "top_k") orelse cfg.default_top_k);
@@ -383,7 +417,6 @@ fn handle_client(
     var enable_thinking = !std.mem.eql(u8, effort, "none");
     if (extract_bool_field(body, "enable_thinking")) |et| enable_thinking = et;
 
-    // Detect multimodal content (image_url / video_url / image / video)
     const is_mm = (vision != null) and has_multimodal_marker(messages_raw);
     var mm_prompt: ?vision_mod.MMPrompt = null;
     defer if (mm_prompt) |*mp| mp.deinit();
@@ -403,8 +436,12 @@ fn handle_client(
         send_http(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"Prompt empty or exceeds context\"}}");
         return;
     }
+    const avail: u32 = cfg.context_tokens_max - @as(u32, @intCast(prompt_len)) - 1;
+    if (max_tokens_req > avail) max_tokens_req = avail;
+    if (max_tokens_req == 0) max_tokens_req = 1;
 
     const seed = sys.monotonic_ns();
+    const created: u64 = @intCast(@max(0, sys.epoch_seconds()));
     engine.sample_params = .{
         .temperature = temp,
         .top_p = top_p,
@@ -419,22 +456,33 @@ fn handle_client(
 
     if (stream_req) {
         const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        _ = sys.write_all(cfd, sse_hdr);
+        if (!sys.write_all(cfd, sse_hdr)) return;
+
+        {
+            var rw = sys.BufWriter.init(bufs.sse);
+            _ = rw.put_slice("data: {\"id\":\"chatcmpl-");
+            _ = rw.put_slice(&id_hex);
+            _ = rw.put_fmt("\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+            _ = rw.put_json_str(cfg.model_name);
+            _ = rw.put_slice(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
+            if (!sys.write_all(cfd, rw.slice())) return;
+        }
 
         const StreamCtx = struct {
             cfd: i32,
             parser: *QwenStreamParser,
             sse_buf: []u8,
             id_hex: []const u8,
+            created: u64,
             model_name: []const u8,
             fn on_tok(ptr: *anyopaque, tid: i32) bool {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 const d = self.parser.feed(tid);
                 if (d.reasoning.len > 0) {
-                    if (!write_sse_delta(self.cfd, self.sse_buf, self.id_hex, self.model_name, d.reasoning, true)) return false;
+                    if (!write_sse_delta(self.cfd, self.sse_buf, self.id_hex, self.created, self.model_name, d.reasoning, true)) return false;
                 }
                 if (d.content.len > 0) {
-                    if (!write_sse_delta(self.cfd, self.sse_buf, self.id_hex, self.model_name, d.content, false)) return false;
+                    if (!write_sse_delta(self.cfd, self.sse_buf, self.id_hex, self.created, self.model_name, d.content, false)) return false;
                 }
                 return true;
             }
@@ -444,6 +492,7 @@ fn handle_client(
             .parser = &parser,
             .sse_buf = bufs.sse,
             .id_hex = &id_hex,
+            .created = created,
             .model_name = cfg.model_name,
         };
         const res = if (mm_prompt) |*mp|
@@ -470,43 +519,24 @@ fn handle_client(
                 @ptrCast(&sctx),
                 null,
             );
-        // Emit tool calls if any
+        parser.flush();
+
         if (parser.tool_count > 0) {
-            var sw = sys.BufWriter.init(bufs.sse);
-            _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
-            _ = sw.put_slice(&id_hex);
-            _ = sw.put_slice("\",\"object\":\"chat.completion.chunk\",\"model\":");
-            _ = sw.put_json_str(cfg.model_name);
-            _ = sw.put_slice(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[");
-            var ti: usize = 0;
-            while (ti < parser.tool_count) : (ti += 1) {
-                const tc = parser.tool_calls[ti];
-                if (ti > 0) _ = sw.put_byte(',');
-                _ = sw.put_fmt("{{\"index\":{d},\"id\":\"call_{s}\",\"type\":\"function\",\"function\":{{\"name\":", .{ ti, tc.id_hex });
-                _ = sw.put_json_str(parser.tool_store_w.buf[tc.name_off .. tc.name_off + tc.name_len]);
-                _ = sw.put_slice(",\"arguments\":");
-                _ = sw.put_json_str(parser.tool_store_w.buf[tc.args_off .. tc.args_off + tc.args_len]);
-                _ = sw.put_slice("}}");
-            }
-            _ = sw.put_slice("]},\"finish_reason\":\"tool_calls\"}]}\n\n");
-            _ = sys.write_all(cfd, sw.slice());
-        } else {
-            var sw = sys.BufWriter.init(bufs.sse);
-            const reason = if (res.tokens_generated >= max_tokens_req) "length" else "stop";
-            _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
-            _ = sw.put_slice(&id_hex);
-            _ = sw.put_slice("\",\"object\":\"chat.completion.chunk\",\"model\":");
-            _ = sw.put_json_str(cfg.model_name);
-            _ = sw.put_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{
-                reason, prompt_len, res.tokens_generated, prompt_len + res.tokens_generated,
-            });
-            _ = sys.write_all(cfd, sw.slice());
+            if (!send_sse_tool_calls(cfd, bufs.sse, &id_hex, created, cfg.model_name, &parser)) return;
         }
-        _ = sys.write_all(cfd, "data: [DONE]\n\n");
+        const reason = if (parser.tool_count > 0) "tool_calls" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        var sw = sys.BufWriter.init(bufs.sse);
+        _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
+        _ = sw.put_slice(&id_hex);
+        _ = sw.put_fmt("\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+        _ = sw.put_json_str(cfg.model_name);
+        _ = sw.put_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
+            reason, prompt_len, res.tokens_generated, prompt_len + res.tokens_generated, res.cached_tokens,
+        });
+        _ = sys.write_all(cfd, sw.slice());
         return;
     }
 
-    // Non-streaming JSON response
     const CollectCtx = struct {
         parser: *QwenStreamParser,
         fn on_tok(ptr: *anyopaque, tid: i32) bool {
@@ -540,12 +570,13 @@ fn handle_client(
             @ptrCast(&cctx),
             null,
         );
+    parser.flush();
 
     const finish_reason = if (parser.tool_count > 0) "tool_calls" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
     var w = sys.BufWriter.init(bufs.resp);
     _ = w.put_slice("{\"id\":\"chatcmpl-");
     _ = w.put_slice(&id_hex);
-    _ = w.put_slice("\",\"object\":\"chat.completion\",\"model\":");
+    _ = w.put_fmt("\",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created});
     _ = w.put_json_str(cfg.model_name);
     _ = w.put_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     _ = w.put_json_str(parser.content_w.slice());
@@ -567,16 +598,167 @@ fn handle_client(
         }
         _ = w.put_byte(']');
     }
-    _ = w.put_fmt("}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tps\":{d:.2}}}}}", .{
+    _ = w.put_fmt("}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tps\":{d:.2}}}}}", .{
         finish_reason,
         prompt_len,
         res.tokens_generated,
         prompt_len + res.tokens_generated,
+        res.cached_tokens,
         res.prefill_ms,
         res.decode_ms,
         if (res.decode_ms > 0.0) @as(f64, @floatFromInt(res.tokens_generated)) / (res.decode_ms / 1000.0) else 0.0,
     });
     send_http(cfd, "200 OK", "application/json", w.slice());
+}
+
+pub fn handle_completions_body(
+    cfd: i32,
+    body: []const u8,
+    engine: *qe.Qwen38Engine,
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    cfg: QwenServerConfig,
+    bufs: *Buffers,
+) void {
+    const prompt_str = extract_string_field(body, "prompt", bufs.render) orelse {
+        send_http(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"Missing prompt\"}}");
+        return;
+    };
+    const stream_req = extract_bool_field(body, "stream") orelse false;
+    var max_tokens_req: u32 = @intCast(@max(1, @min(131072, extract_i64_field(body, "max_tokens") orelse 4096)));
+    const temp: f32 = extract_f32_field(body, "temperature") orelse cfg.default_temperature;
+    const top_p: f32 = extract_f32_field(body, "top_p") orelse cfg.default_top_p;
+    const top_k: i32 = @intCast(extract_i64_field(body, "top_k") orelse cfg.default_top_k);
+
+    const prompt_len = tokenizer.encode_into(prompt_str, true, &bufs.tok_scratch, bufs.prompt_ids);
+    if (prompt_len == 0 or prompt_len >= cfg.context_tokens_max) {
+        send_http(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"Prompt empty or exceeds context\"}}");
+        return;
+    }
+    const avail: u32 = cfg.context_tokens_max - @as(u32, @intCast(prompt_len)) - 1;
+    if (max_tokens_req > avail) max_tokens_req = avail;
+    if (max_tokens_req == 0) max_tokens_req = 1;
+
+    const seed = sys.monotonic_ns();
+    const created: u64 = @intCast(@max(0, sys.epoch_seconds()));
+    engine.sample_params = .{ .temperature = temp, .top_p = top_p, .top_k = top_k, .seed = seed };
+    var id_hex: [12]u8 = undefined;
+    var prng = seed;
+    fill_hex(&prng, &id_hex);
+    var parser = QwenStreamParser.init(tokenizer, true, false, bufs, prng);
+
+    if (stream_req) {
+        const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        if (!sys.write_all(cfd, sse_hdr)) return;
+        const SC = struct {
+            cfd: i32,
+            parser: *QwenStreamParser,
+            sse_buf: []u8,
+            id_hex: []const u8,
+            created: u64,
+            model_name: []const u8,
+            fn on_tok(ptr: *anyopaque, tid: i32) bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                const d = self.parser.feed(tid);
+                if (d.content.len == 0) return true;
+                var w = sys.BufWriter.init(self.sse_buf);
+                _ = w.put_slice("data: {\"id\":\"cmpl-");
+                _ = w.put_slice(self.id_hex);
+                _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created});
+                _ = w.put_json_str(self.model_name);
+                _ = w.put_slice(",\"choices\":[{\"index\":0,\"text\":");
+                _ = w.put_json_str(d.content);
+                _ = w.put_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+                return sys.write_all(self.cfd, w.slice());
+            }
+        };
+        var sctx: SC = .{ .cfd = cfd, .parser = &parser, .sse_buf = bufs.sse, .id_hex = &id_hex, .created = created, .model_name = cfg.model_name };
+        const res = engine.generate(bufs.prompt_ids[0..prompt_len], max_tokens_req, tokenizer.id_im_end, tokenizer.id_endoftext, SC.on_tok, @ptrCast(&sctx), null);
+        const reason = if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        var w = sys.BufWriter.init(bufs.sse);
+        _ = w.put_slice("data: {\"id\":\"cmpl-");
+        _ = w.put_slice(&id_hex);
+        _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+        _ = w.put_json_str(cfg.model_name);
+        _ = w.put_fmt(",\"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{reason});
+        _ = sys.write_all(cfd, w.slice());
+    } else {
+        const CC = struct {
+            parser: *QwenStreamParser,
+            fn on_tok(ptr: *anyopaque, tid: i32) bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                _ = self.parser.feed(tid);
+                return true;
+            }
+        };
+        var cctx: CC = .{ .parser = &parser };
+        const res = engine.generate(bufs.prompt_ids[0..prompt_len], max_tokens_req, tokenizer.id_im_end, tokenizer.id_endoftext, CC.on_tok, @ptrCast(&cctx), null);
+        const reason = if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        var w = sys.BufWriter.init(bufs.resp);
+        _ = w.put_slice("{\"id\":\"cmpl-");
+        _ = w.put_slice(&id_hex);
+        _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+        _ = w.put_json_str(cfg.model_name);
+        _ = w.put_slice(",\"choices\":[{\"index\":0,\"text\":");
+        _ = w.put_json_str(parser.content_w.slice());
+        _ = w.put_fmt(",\"logprobs\":null,\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+            reason, prompt_len, res.tokens_generated, prompt_len + res.tokens_generated,
+        });
+        send_http(cfd, "200 OK", "application/json", w.slice());
+    }
+}
+
+fn send_sse_tool_calls(
+    cfd: i32,
+    sse_buf: []u8,
+    id_hex: []const u8,
+    created: u64,
+    model_name: []const u8,
+    parser: *const QwenStreamParser,
+) bool {
+    const arg_chunk_bytes: usize = 4096;
+    var ti: usize = 0;
+    while (ti < parser.tool_count) : (ti += 1) {
+        const tc = parser.tool_calls[ti];
+        const tname = parser.tool_store_w.buf[tc.name_off .. tc.name_off + tc.name_len];
+        const targs = parser.tool_store_w.buf[tc.args_off .. tc.args_off + tc.args_len];
+
+        var first_end: usize = @min(targs.len, arg_chunk_bytes);
+        if (first_end < targs.len) {
+            var back: usize = 0;
+            while (back < 4 and first_end > 1 and (targs[first_end] & 0xC0) == 0x80) : (back += 1) first_end -= 1;
+        }
+        var sw = sys.BufWriter.init(sse_buf);
+        _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
+        _ = sw.put_slice(id_hex);
+        _ = sw.put_fmt("\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+        _ = sw.put_json_str(model_name);
+        _ = sw.put_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{s}\",\"type\":\"function\",\"function\":{{\"name\":", .{ ti, tc.id_hex });
+        _ = sw.put_json_str(tname);
+        _ = sw.put_slice(",\"arguments\":");
+        _ = sw.put_json_str(targs[0..first_end]);
+        _ = sw.put_slice("}}]},\"finish_reason\":null}]}\n\n");
+        if (!sys.write_all(cfd, sw.slice())) return false;
+
+        var off: usize = first_end;
+        while (off < targs.len) {
+            var end: usize = @min(targs.len, off + arg_chunk_bytes);
+            if (end < targs.len) {
+                var back: usize = 0;
+                while (back < 4 and end > off + 1 and (targs[end] & 0xC0) == 0x80) : (back += 1) end -= 1;
+            }
+            sw.reset();
+            _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
+            _ = sw.put_slice(id_hex);
+            _ = sw.put_fmt("\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+            _ = sw.put_json_str(model_name);
+            _ = sw.put_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{ti});
+            _ = sw.put_json_str(targs[off..end]);
+            _ = sw.put_slice("}}]},\"finish_reason\":null}]}\n\n");
+            if (!sys.write_all(cfd, sw.slice())) return false;
+            off = end;
+        }
+    }
+    return true;
 }
 
 pub fn render_qwen_single_user_prompt(writer: *sys.BufWriter, prompt_text: []const u8, effort: []const u8) void {
@@ -596,6 +778,43 @@ pub fn render_qwen_single_user_prompt(writer: *sys.BufWriter, prompt_text: []con
     }
 }
 
+fn emit_qwen_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, scratch: []u8) void {
+    if (tc_arr.len < 2 or tc_arr[0] != '[') return;
+    var tcp: usize = 1;
+    var iter: u32 = 0;
+    while (tcp < tc_arr.len and iter < 64) : (iter += 1) {
+        tokenizer_mod.skip_ws(tc_arr, &tcp);
+        if (tcp >= tc_arr.len or tc_arr[tcp] == ']') break;
+        const st = tcp;
+        tokenizer_mod.skip_json_value(tc_arr, &tcp);
+        const obj = tc_arr[st..tcp];
+        if (extract_raw_field(obj, "function")) |fn_obj| {
+            var nb: [256]u8 = undefined;
+            if (extract_string_field(fn_obj, "name", &nb)) |fname| {
+                _ = w.put_slice("\n<tool_call>\n{\"name\":");
+                _ = w.put_json_str(fname);
+                _ = w.put_slice(",\"arguments\":");
+                if (extract_raw_field(fn_obj, "arguments")) |ar| {
+                    if (ar.len > 0 and ar[0] == '"') {
+                        var ap: usize = 0;
+                        const astr = tokenizer_mod.parse_json_string(ar, &ap, scratch) orelse "{}";
+                        const tr = trim_ws(astr);
+                        _ = w.put_slice(if (tr.len > 0) tr else "{}");
+                    } else {
+                        const tr = trim_ws(ar);
+                        _ = w.put_slice(if (tr.len > 0) tr else "{}");
+                    }
+                } else {
+                    _ = w.put_slice("{}");
+                }
+                _ = w.put_slice("}\n</tool_call>");
+            }
+        }
+        tokenizer_mod.skip_ws(tc_arr, &tcp);
+        if (tcp < tc_arr.len and tc_arr[tcp] == ',') tcp += 1;
+    }
+}
+
 fn render_qwen_chatml(
     w: *sys.BufWriter,
     messages_json: []const u8,
@@ -604,7 +823,6 @@ fn render_qwen_chatml(
     enable_thinking: bool,
     scratch: []u8,
 ) void {
-    // Check if first message is system
     var pos: usize = 1;
     var has_sys = false;
     var sys_emitted = false;
@@ -654,6 +872,11 @@ fn render_qwen_chatml(
                 _ = w.put_slice(role);
                 _ = w.put_byte('\n');
                 _ = w.put_slice(content);
+                if (std.mem.eql(u8, role, "assistant")) {
+                    if (extract_raw_field(mobj, "tool_calls")) |tc_arr| {
+                        emit_qwen_tool_calls(w, tc_arr, scratch);
+                    }
+                }
                 _ = w.put_slice("<|im_end|>\n");
             }
         }
@@ -846,11 +1069,11 @@ fn extract_content_text(mobj: []const u8, scratch: []u8) []const u8 {
     return "";
 }
 
-fn write_sse_delta(cfd: i32, buf: []u8, id_hex: []const u8, model_name: []const u8, text: []const u8, is_reasoning: bool) bool {
+fn write_sse_delta(cfd: i32, buf: []u8, id_hex: []const u8, created: u64, model_name: []const u8, text: []const u8, is_reasoning: bool) bool {
     var w = sys.BufWriter.init(buf);
     _ = w.put_slice("data: {\"id\":\"chatcmpl-");
     _ = w.put_slice(id_hex);
-    _ = w.put_slice("\",\"object\":\"chat.completion.chunk\",\"model\":");
+    _ = w.put_fmt("\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
     _ = w.put_json_str(model_name);
     _ = w.put_slice(",\"choices\":[{\"index\":0,\"delta\":{");
     _ = w.put_slice(if (is_reasoning) "\"reasoning_content\":" else "\"content\":");

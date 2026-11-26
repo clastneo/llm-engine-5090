@@ -2,26 +2,31 @@
 
 A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine and OpenAI-compatible HTTP/SSE server tailored for **NVIDIA RTX 5090 (32 GiB VRAM)** — supporting two flagship multimodal reasoning architectures in a single auto-detecting binary:
 
-1. **`Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`): 64-layer Gated DeltaNet + Full Gated Attention dense NVFP4+FP8 model with **256K Q4 KV**, **Native Built-In MTP + Copy-Decode (`~195–295 tok/s`)**, **27-layer ViT Image & Video (`0 VRAM` standby)**, and **Runtime Fisher-LDA Ablation**.
-2. **`Inkling-2-Mini`** (`Inkling2LoopForConditionalGeneration`): 24-physical → **48-effective Looped 128-Expert Top-8 MoE** (NVFP4 `L0..19` + MXFP8 `L20..23`) with **512K Q4 KV (`~161 tok/s` base / `~199 tok/s` Copy-Decode)**, **23-layer ViT Image (`0 VRAM` standby)**, and **48-visit Runtime Fisher-LDA Ablation**.
+1. **`Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`): 64-layer Gated DeltaNet + Full Gated Attention dense NVFP4+FP8 model with **256K Q4 KV**, **Zero-Shuffle 64B Blackwell Tensor Core (`mma.m16n8k16`) + Native MTP + SuffixDecoding (`~256–320 tok/s`)**, **Async PCIe Double-Buffered Offload (`~53 tok/s` at 28L offload)**, **27-layer ViT Image & Video (`0 VRAM` standby)**, and **Runtime Fisher-LDA Ablation**.
+2. **`Inkling-2-Mini`** (`Inkling2LoopForConditionalGeneration`): 24-physical → **48-effective Looped 128-Expert Top-8 MoE** (NVFP4 `L0..19` + MXFP8 `L20..23`) with **512K Hybrid SWA-BF16 / Global-Q4 KV**, **Blackwell Tensor Core + Compact Active-Expert MoE + MPK-Fused SConv-Res + DSpark + SuffixDecoding (`~191 tok/s` B=1 / `~271–296 tok/s` DSpark)**, **23-layer ViT Image (`0 VRAM` standby)**, and **48-visit Runtime Fisher-LDA Ablation**.
 
 ---
 
 ## Highlights
 
 - **Single Auto-Detecting Binary (`llm-engine-5090`)**: Automatically detects `model_type` (`"qwen3_5"` vs `"inkling2_loop"`) from `<model_dir>/config.json`, loads directly from unmodified official Safetensors checkpoints into a single contiguous `GpuArena` (`cudaMalloc`), and captures CUDA Graphs for `B=1` decode and `B=2..8` speculative verification.
+- **Built-In 2-Plane Multi-Model Internal Router & Control Center UI (`llm-engine-5090 router`)**:
+  - **Non-Blocking Control Plane (`<1ms` latency under 100% GPU load)**: `/ui` (embedded zero-CDN Control Center Web UI), `/health`, `/v1/models`, `/v1/router/status`, `/v1/router/metrics` (live RTX 5090 VRAM via `cudaMemGetInfo`, queue depth, prefix cache hits/RAM, hot-swap telemetry).
+  - **Exclusive Max-Speed Hot-Swap OR Simultaneous Dual-Model Co-Residency (`--co-resident` / `POST /v1/router/preset`)**: Keep both `Inkling-2-Mini` and `Qwen3.8-27B` resident simultaneously in RTX 5090 VRAM + async PCIe double-buffered layer offload (`--offload-layers`, `~53 tok/s` Qwen3.8 at 28L offload) with **0-second model switching**, or switch back to full-VRAM Exclusive Max-Speed (`~271–296 / ~256–320 tok/s`) in one click from `/ui` or API.
+  - **Swarm-Ready Scheduling & Resource Reclamation**: Model-affinity batching with anti-starvation aging, disconnected-client queue pruning, pre-flight VRAM guard, per-slot idle auto-unload, `POSIX_FADV_DONTNEED` page-cache release (eliminates 19 GiB WSL2 RAM bloat), and `cudaDeviceScheduleYield` sync.
+  - **Live Runtime Control Endpoints**: `POST /v1/router/preload`, `POST /v1/router/unload` (single-model or all), `POST /v1/router/config` (per-model options + live reload), `POST /v1/router/preset`, `POST /v1/router/cache/clear`.
 - **Full `Qwen3.8-27B` Hybrid Architecture (64 Layers)**:
-  - **48× Gated DeltaNet (`linear_attention`) layers**: Causal 4-tap depthwise Conv1d + SiLU, high-occupancy **192-CTA warp-level FP32 Gated Delta Rule** decode kernel (saturating RTX 5090 SMs with zero `__syncthreads()`), register-resident prefill scan, and per-head `RMSNormGated`.
+  - **48× Gated DeltaNet (`linear_attention`) layers**: Causal 4-tap depthwise Conv1d + SiLU, high-occupancy **192-CTA warp-level FP32 Gated Delta Rule** decode kernel (saturating RTX 5090 SMs with zero `__syncthreads()`), fused `B=1..8` GDN in-proj & Full QKV, 2-launch graphed 48-layer GDN rollback, and per-head `RMSNormGated`.
   - **16× Full Gated Attention (`self_attn`) layers**: Zero-centered `(1 + w)` RMSNorm on Q/K, Partial M-RoPE (`64/256`, `θ = 10,000,000`), Split-K decode & causal prefill fused with `sigmoid(gate)` output gating.
-  - **64× Dense NVFP4 SwiGLU MLP** + **Native Built-In Qwen3.8 MTP + N-gram Copy-Decode**: `~195–199 tok/s` at 256K context (`~295 tok/s` on code edits) with `0.09 ms` exact GDN state rollback.
+  - **64× Dense NVFP4 SwiGLU MLP (128-bit `uint4` loads + hoisted dequant)** + **Graphed NVFP4 MTP + Copy-Decode** + **Host-RAM Prefix KV+GDN Cache** + **256-bin Histogram Sampler**: zero host-sync draft chaining across both text and multimodal turns.
   - **Native 27-Layer Qwen3.8 ViT (Image + Video, `0 VRAM` standby)**: Lazy-loads `model.visual.*` (`~1.08 GiB`, `~0.11 s` warm) on demand with 3D `Conv3d` patch embedding, 2D Vision RoPE, timestamped video framing, and interleaved 3D M-RoPE.
 - **Full `Inkling-2-Mini` Looped MoE Architecture (24 Physical → 48 Effective Layers)**:
+  - **Dual Quantization Modes (`--mode fp8 | exact`)**: `--mode fp8` (default for `serve`) applies row-wise FP8 + Blackwell Tensor Core `mma.m16n8k16` & PDL to attention dense/unembed (`KLD < 0.01`) while keeping **all 24 MoE expert layers 100% official NVFP4/MXFP8**; `--mode exact` keeps BF16 dense/unembed (`0.0000 KLD`).
+  - **Official DSpark 3-Layer NVFP4 Block Drafter + Folded Markov RNN Head**: Loads `mtp.safetensors` + `draft_vocab_49k.bin`, extracts taps at visits `[5, 23, 41, 48]`, runs CUDA-graphed `B=2..8` verification, **Exact Leviathan/Chen Stochastic Rejection Sampling** (`T > 0`), and O(1) Prompt-Lookup speculative drafting (`min_match_len=16`).
+  - **GQA=3 KV-Grouped Hybrid Attention + 12-Slot Swarm Prefix Cache**: Lossless **SWA-BF16** (`40` fixed-ring layers) + **Global-Q4/FP8** (`8` long-context layers up to 512K via `--swa-kv bf16 --kv q4|fp8`), plus 12-slot Host-RAM Prefix KV+SConv+DSpark cache (`10` 4K+ shielded agent slots + `2` scratch slots, in-place session upgrade, `6 GiB` host-RAM cap, `0` extra VRAM).
   - **Looped Core (`L6..17` × 3 passes)**: Exact **AttnRes** block attention residuals, cross-pass **MessageAttention**, multi-SM low-rank **MessageGate** (`rank = 64`, fused 3-way Q/K/V), static & global dynamic **SConv** (`k = 4`) with `0.003 ms` state-history rollback.
-  - **Hybrid Attention (40 SWA 1024-window + 8 Global 512K layers)**: GQA `24Q/8KV` (`head_dim = 128`), Q/K L2-Clip (`22.627417`), Global LogScale, V unweighted RMSNorm, learned `RelativePositionBias` (`d_rel = 16`, `extent = 1024`), per-token **Attention Sinks**, fused `sigmoid(gate_attn)` output, 8-way Split-K SWA (`192` blocks) & 64-way Split-K Global decode.
   - **128-Expert Top-8 Mixed-Precision MoE**: Multi-SM 32-block FP32 sigmoid router (`route_scale = 8.0`), interleaved `w13` (`gate = 2j`, `up = 2j + 1`) + `SoftcappedSwiGLU(4.0, 25.0)` for **NVFP4 (`L0..19`)** and **MXFP8 (`L20..23`, UE8M0 block-32, FP32 accumulation)**, plus GPU-grouped prefill MoE and cuBLAS BF16 Tensor Core prefill GEMMs.
-  - **512K Native Context (`~22.82 GiB` VRAM)**: 8 Global Group-32 Asymmetric Q4 KV layers (`5.10 GiB` for `524,288` tokens) + 40 SWA `2048`-slot ring KV caches + `17.59 GiB` weights (~9 GiB headroom on RTX 5090).
-  - **Native 23-Layer Inkling-2 ViT Vision (`0 VRAM` standby)**: Lazy-loads all 422 `model.visual.*` BF16 tensors (`0.78 GiB`, `0.11 s` warm) on demand with CLS token, bilinear `32×32` (`align_corners=False`) positional embeddings, `ln_pre`, 2D axial pairwise RoPE, LayerScale (`ls_1`/`ls_2`), exact GELU, and 2×2 spatial merger (`proj_in` → `proj_out` → `2304`).
-  - **Exact `o200k_base` Tokenizer & Inkling Chat Template**: Supports `Thinking effort level` (`none`..`max`), `<|content_thinking|>` → `reasoning_content`, `<|content_text|>` → `content`, `<|content_invoke_tool_json|>` → OpenAI `tool_calls`, and multimodal `<|content_image|>` injection.
+  - **512K Native Context + Native 23-Layer Inkling-2 ViT Vision (`0 VRAM` standby)** + **OpenAI Tool Calling** (normalized `tool_declare`, prior `assistant.tool_calls` reconstruction, `tool_call_id` resolution, EOS `tool_json` flush, 4 KiB chunked SSE tool arguments).
 - **Runtime-Gated Fisher-LDA Directional Ablation (`--ablation`)**:
   - Leaves official checkpoints **100% unmodified** (zero re-quantization loss).
   - Supports both 64-layer Qwen3.8 (`~5.25 MiB`) and 48-visit Inkling-2-Mini (`~1.8 MiB`) runtime Fisher-LDA sidecars:
@@ -61,20 +66,38 @@ zig build                     # builds ReleaseFast ./zig-out/bin/llm-engine-5090
   --ablation /opt/models/qwen38-27b-nvfp4/qwen38-27b-ablation.safetensors
 ```
 
-### Inkling-2-Mini (512K Context + 23L ViT Vision + Runtime Ablation)
+### Built-In Single-Endpoint Multi-Model Router + Web UI (`/ui`)
+```bash
+# Auto-discovers /opt/models/{inkling-2-mini,qwen38-27b-nvfp4} (Control Center UI at http://127.0.0.1:8765/ui)
+./zig-out/bin/llm-engine-5090 router --host 0.0.0.0 --port 8765 --idle-unload 1800 --preload inkling-2-mini
+
+# Simultaneous Dual-Model Co-Resident mode (both Inkling-2-Mini + Qwen3.8-27B loaded at once, 0s switching!)
+./zig-out/bin/llm-engine-5090 router --host 0.0.0.0 --port 8765 --co-resident --preload all
+
+# Or with explicit --route specs:
+./zig-out/bin/llm-engine-5090 router --port 8765 \
+  --route "inkling-2-mini=/opt/models/inkling-2-mini|mode=fp8|kv=q4|swa-kv=bf16|ctx=524288|offload=0|ablation=/opt/models/inkling-2-mini/inkling-2-mini-abliterated.safetensors|aliases=inkling2-engine5090,inkling2" \
+  --route "qwen3.8-27b=/opt/models/qwen38-27b-nvfp4|kv=q4|ctx=262144|offload=0|ablation=/opt/models/qwen38-27b-nvfp4/qwen38-27b-ablation.safetensors|aliases=qwen38-engine5090,qwen38"
+```
+
+### Inkling-2-Mini (`--mode fp8 | exact`, 512K Context + DSpark + 23L ViT Vision + Ablation)
 ```bash
 # CLI text / image generation
 ./zig-out/bin/llm-engine-5090 generate /opt/models/inkling-2-mini \
-  --prompt "Compute 17 * 23 + 45." --effort low --kv q4 --ctx 8192
+  --mode fp8 --prompt "Compute 17 * 23 + 45." --effort low --kv q4 --ctx 8192
 
 ./zig-out/bin/llm-engine-5090 generate /opt/models/inkling-2-mini \
   --image /path/to/photo.png --prompt "Describe this image concisely." \
   --effort none --kv q4 --ctx 8192
 
-# OpenAI HTTP/SSE Server (512K Q4 KV + 48-visit Fisher-LDA ablation)
+# OpenAI HTTP/SSE Server (FP8 TC + DSpark + Prefix KV Cache + 512K Q4 KV + 48L Ablation)
 ./zig-out/bin/llm-engine-5090 serve /opt/models/inkling-2-mini \
-  --host 0.0.0.0 --port 18106 --kv q4 --ctx 524288 \
+  --host 0.0.0.0 --port 18106 --mode fp8 --kv q4 --ctx 524288 \
   --ablation /opt/models/inkling-2-mini/inkling-2-mini-abliterated.safetensors
+
+# Built-in exact vs FP8 FP64 KLD verification
+./zig-out/bin/llm-engine-5090 logits /opt/models/inkling-2-mini --mode exact --kv bf16 --ctx 4096 --prompt "Hello world" --out /tmp/ink2_exact.bin
+./zig-out/bin/llm-engine-5090 kld    /opt/models/inkling-2-mini --mode fp8   --kv q4   --ctx 4096 --prompt "Hello world" --ref /tmp/ink2_exact.bin
 ```
 
 ### Build Your Own Qwen3.8 Runtime Fisher-LDA Sidecar (~5.25 MiB)

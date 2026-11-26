@@ -21,6 +21,8 @@ pub const CLinearWeight = extern struct {
 // --- CUDA Runtime Primitives ---
 pub extern "c" fn le5090_cuda_malloc(ptr: *?*anyopaque, bytes: usize) i32;
 pub extern "c" fn le5090_cuda_free(ptr: ?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_mem_get_info(free_bytes: *usize, total_bytes: *usize) i32;
+pub extern "c" fn le5090_cuda_set_device_yield() i32;
 pub extern "c" fn le5090_cuda_malloc_host_pinned(ptr: *?*anyopaque, bytes: usize, mapped: u8) i32;
 pub extern "c" fn le5090_cuda_free_host(ptr: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_host_get_device_pointer(dev_ptr: *?*anyopaque, host_ptr: *anyopaque) i32;
@@ -30,11 +32,23 @@ pub extern "c" fn le5090_cuda_memcpy_h2d_async(dst: *anyopaque, src: *const anyo
 pub extern "c" fn le5090_cuda_memcpy_d2h_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn qwen38_bf16_to_fp8_rowwise(src_bf16: *const anyopaque, dst_fp8: *anyopaque, row_scales: [*]f32, rows: i32, cols: i32) void;
+pub extern "c" fn le5090_pack_bf16_to_nvfp4(
+    src_bf16: *const anyopaque,
+    dst_data: *anyopaque,
+    dst_scales: [*]u8,
+    d_amax: *f32,
+    rows: i32,
+    cols: i32,
+) f32;
 pub extern "c" fn le5090_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_device_sync() i32;
 pub extern "c" fn le5090_cuda_stream_create(out_stream: *?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_stream_destroy(stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_stream_sync(stream: ?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_event_create(out_event: *?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_event_destroy(event: ?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_event_record(event: ?*anyopaque, stream: ?*anyopaque) i32;
+pub extern "c" fn le5090_cuda_stream_wait_event(stream: ?*anyopaque, event: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_graph_begin(stream: ?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_graph_end_instantiate(stream: ?*anyopaque, out_exec: *?*anyopaque) i32;
 pub extern "c" fn le5090_cuda_graph_launch(exec: ?*anyopaque, stream: ?*anyopaque) i32;
@@ -80,6 +94,19 @@ pub extern "c" fn qwen38_mtp_prep_fc_f16(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn le5090_launch_fused_gdn_in_proj(
+    w_qkv: *const CLinearWeight,
+    w_z: *const CLinearWeight,
+    w_a: *const anyopaque,
+    w_b: *const anyopaque,
+    x_h: *const anyopaque,
+    out_qkv: [*]f32,
+    out_z: [*]f32,
+    out_a: [*]f32,
+    out_b: [*]f32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn le5090_launch_fused_gdn_in_proj_b1(
     w_qkv: *const CLinearWeight,
     w_z: *const CLinearWeight,
@@ -90,6 +117,17 @@ pub extern "c" fn le5090_launch_fused_gdn_in_proj_b1(
     out_z: [*]f32,
     out_a: [*]f32,
     out_b: [*]f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn le5090_launch_fused_full_qkv(
+    w_q: *const CLinearWeight,
+    w_k: *const CLinearWeight,
+    w_v: *const CLinearWeight,
+    x_h: *const anyopaque,
+    out_q: [*]f32,
+    out_k: [*]f32,
+    out_v: [*]f32,
+    batch_size: i32,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn le5090_launch_fused_full_qkv_b1(
@@ -107,6 +145,30 @@ pub extern "c" fn le5090_launch_fused_full_qkv_b1(
 pub extern "c" fn qwen38_fill_f32(dst: [*]f32, val: f32, n: i32) void;
 pub extern "c" fn qwen38_bf16_to_f32(src: *const anyopaque, dst: [*]f32, n: i32) void;
 pub extern "c" fn qwen38_add_pos(d_pos: *i32, delta: i32, stream: ?*anyopaque) void;
+pub extern "c" fn qwen38_set_pos(d_pos: *i32, val: i32, stream: ?*anyopaque) void;
+pub extern "c" fn qwen38_mtp_chain_token(
+    d_out_tokens: [*]const i32,
+    d_tokens: [*]i32,
+    d_draft_buf: [*]i32,
+    step_idx: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn qwen38_gdn_replay_all48(
+    hist_qkv: [*]f32,
+    hist_a: [*]const f32,
+    hist_b: [*]const f32,
+    conv_w_ptrs: *const anyopaque,
+    a_log_ptrs: *const anyopaque,
+    dt_bias_ptrs: *const anyopaque,
+    snap_conv_base: *const anyopaque,
+    conv_base: *anyopaque,
+    conv_stride_bytes: usize,
+    snap_rec_base: *const anyopaque,
+    rec_base: *anyopaque,
+    rec_stride_bytes: usize,
+    keep_count: i32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn qwen38_bf16_linear_h(
     w: *const anyopaque,
     x_h: *const anyopaque,
@@ -299,7 +361,52 @@ pub extern "c" fn qwen38_lm_head_sample(
 ) void;
 
 // --- Inkling-2-Mini (Inkling2Loop) Blackwell Kernels ---
+pub const CInk2DsparkLayerWeights = extern struct {
+    is_local: i32 = 0,
+    input_norm: ?*anyopaque = null,
+    post_norm: ?*anyopaque = null,
+    dflare_norm: ?*anyopaque = null,
+    q_norm: ?*anyopaque = null,
+    k_norm: ?*anyopaque = null,
+    k_norm_ctx: ?*anyopaque = null,
+    w_qkv: CLinearWeight = .{},
+    w_o: CLinearWeight = .{},
+    w_gu: CLinearWeight = .{},
+    w_down: CLinearWeight = .{},
+    w_kv_ctx: CLinearWeight = .{},
+};
+
+pub const CInk2DsparkWeights = extern struct {
+    loaded: i32 = 0,
+    draft_vocab_size: i32 = 0,
+    fuse_alpha: ?[*]f32 = null,
+    mask_embed: ?*anyopaque = null,
+    norm_w: ?*anyopaque = null,
+    markov_dflare_norm: ?*anyopaque = null,
+    markov_w1: ?*anyopaque = null,
+    rnn_bias: ?*anyopaque = null,
+    rnn_w_sp: ?*anyopaque = null,
+    rnn_w_h: ?*anyopaque = null,
+    rnn_w_f: ?*anyopaque = null,
+    hidden_out_w: ?*anyopaque = null,
+    hidden_out_b: ?*anyopaque = null,
+    unembed_draft: CLinearWeight = .{},
+    fold_w: CLinearWeight = .{},
+    fold_b: ?[*]f32 = null,
+    draft_vocab_ids: ?[*]i32 = null,
+    inv_draft_vocab_ids: ?[*]i32 = null,
+    layers: [3]CInk2DsparkLayerWeights = @splat(.{}),
+};
+
 pub extern "c" fn ink2_set_pos(d_pos: *i32, val: i32, stream: ?*anyopaque) void;
+pub extern "c" fn ink2_rollback_conv_if_needed(
+    conv_base: *anyopaque,
+    conv_hist_base: *const anyopaque,
+    d_num_acc: *const i32,
+    batch_b: i32,
+    conv_total_bytes: usize,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn ink2_embed_norm(
     embed: *const anyopaque,
     norm_w: *const anyopaque,
@@ -333,6 +440,18 @@ pub extern "c" fn ink2_attn_res_norm_f16(
     partial: [*]const f32,
     query: [*]const f32,
     norm_w: *const anyopaque,
+    out_h: *anyopaque,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_attn_res_norm_f32_f16(
+    block_states: [*]const f32,
+    n_blocks: i32,
+    block_stride_tokens: i32,
+    partial: [*]const f32,
+    query: [*]const f32,
+    norm_w: *const anyopaque,
+    out_f32: [*]f32,
     out_h: *anyopaque,
     batch_size: i32,
     stream: ?*anyopaque,
@@ -379,6 +498,15 @@ pub extern "c" fn ink2_message_gate_norm_f16(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn ink2_linear_h(
+    w: *const CLinearWeight,
+    x_h: *const anyopaque,
+    y: [*]f32,
+    bf16_scratch: *anyopaque,
+    w_bf16_scratch: ?*anyopaque,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn ink2_bf16_linear_h(
     w: *const anyopaque,
     x_h: *const anyopaque,
@@ -389,12 +517,12 @@ pub extern "c" fn ink2_bf16_linear_h(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
-pub extern "c" fn ink2_fused_attn_projs_b1(
-    wq: *const anyopaque,
-    wk: *const anyopaque,
-    wv: *const anyopaque,
-    wr: *const anyopaque,
-    wg: *const anyopaque,
+pub extern "c" fn ink2_fused_attn_projs(
+    wq: *const CLinearWeight,
+    wk: *const CLinearWeight,
+    wv: *const CLinearWeight,
+    wr: *const CLinearWeight,
+    wg: *const CLinearWeight,
     wsink: *const anyopaque,
     wk_dyn: ?*const anyopaque,
     wv_dyn: ?*const anyopaque,
@@ -409,6 +537,7 @@ pub extern "c" fn ink2_fused_attn_projs_b1(
     out_sink: [*]f32,
     out_k_dyn: ?[*]f32,
     out_v_dyn: ?[*]f32,
+    batch_size: i32,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn ink2_static_sconv(
@@ -418,6 +547,23 @@ pub extern "c" fn ink2_static_sconv(
     state_hist: ?[*]f32,
     hist_stride_f32: usize,
     c: i32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_static_sconv_ablate_res(
+    res_x: [*]f32,
+    y_in: [*]f32,
+    block_dst: ?[*]f32,
+    w_bf16: *const anyopaque,
+    state: [*]f32,
+    state_hist: ?[*]f32,
+    hist_stride_f32: usize,
+    abl_dir: ?[*]const f32,
+    abl_det: ?[*]const f32,
+    abl_w: f32,
+    abl_off: f32,
+    abl_thresh: f32,
+    is_boundary: i32,
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
@@ -525,7 +671,7 @@ pub extern "c" fn ink2_ablate_and_res(
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn ink2_lm_head_sample(
-    unembed: *const anyopaque,
+    unembed: *const CLinearWeight,
     x_h: *const anyopaque,
     out_tokens: [*]i32,
     out_logits: ?[*]f32,
@@ -534,6 +680,104 @@ pub extern "c" fn ink2_lm_head_sample(
     sample_cfg: ?*const CSampleConfig,
     d_pos: *const i32,
     batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_lm_head_verify_stoch(
+    unembed: *const CLinearWeight,
+    x_h: *const anyopaque,
+    target_logits: [*]f32,
+    scratch_val: [*]f32,
+    scratch_idx: [*]i32,
+    draft_tokens: [*]const i32,
+    draft_probs: ?[*]const f32,
+    draft_q_sel: ?[*]const f32,
+    inv_draft_lut: ?[*]const i32,
+    d_draft_is_delta: *const i32,
+    vd: i32,
+    batch_size: i32,
+    sample_cfg: *const CSampleConfig,
+    d_pos: *i32,
+    out_accepted: [*]i32,
+    out_num_accepted: *i32,
+    d_next_anchor: *i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_copy_taps(
+    src: [*]const f32,
+    taps: [*]f32,
+    slot: i32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_split_dspark_rnn(
+    full_w: *const anyopaque,
+    w_sp: *anyopaque,
+    w_h: *anyopaque,
+    w_f: *anyopaque,
+) void;
+pub extern "c" fn ink2_compute_dspark_fold(
+    unembed_sub_bf16: *const anyopaque,
+    hidden_out_w_bf16: *const anyopaque,
+    hidden_out_b_bf16: *const anyopaque,
+    out_fold_b: [*]f32,
+    out_fold_w_bf16: *anyopaque,
+    vd: i32,
+) void;
+pub extern "c" fn ink2_dspark_commit(
+    dw: *const CInk2DsparkWeights,
+    taps: [*]const f32,
+    ctx_k: [*]?*anyopaque,
+    ctx_v: [*]?*anyopaque,
+    ctx_ks: [*]?*anyopaque,
+    ctx_vs: [*]?*anyopaque,
+    ctx_cap: [*]const i32,
+    global_kv_fmt: i32,
+    f_ring: [*]f32,
+    scratch_mix_h: *anyopaque,
+    scratch_kv: [*]f32,
+    batch_size: i32,
+    d_pos: *const i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_dspark_draft(
+    embed: *const anyopaque,
+    embed_norm: *const anyopaque,
+    dw: *const CInk2DsparkWeights,
+    d_anchor: *const i32,
+    d_pos: *const i32,
+    num_drafts: i32,
+    ctx_k: [*]?*anyopaque,
+    ctx_v: [*]?*anyopaque,
+    ctx_ks: [*]?*anyopaque,
+    ctx_vs: [*]?*anyopaque,
+    ctx_cap: [*]const i32,
+    global_kv_fmt: i32,
+    split_buf: [*]f32,
+    f_ring: [*]const f32,
+    ws: [*]f32,
+    out_drafts: [*]i32,
+    out_conf: ?[*]f32,
+    sample_cfg: ?*const CSampleConfig,
+    out_draft_probs: ?[*]f32,
+    out_draft_q_sel: ?[*]f32,
+    out_draft_is_delta: ?*i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_assemble_verify_tokens(
+    d_anchor: *const i32,
+    d_drafts: [*]const i32,
+    d_tokens: [*]i32,
+    num_drafts: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn ink2_spec_verify_greedy(
+    target_preds: [*]const i32,
+    draft_tokens: [*]const i32,
+    batch_size: i32,
+    out_accepted: [*]i32,
+    out_num_accepted: *i32,
+    d_pos: *i32,
+    d_next_anchor: *i32,
     stream: ?*anyopaque,
 ) void;
 

@@ -1,13 +1,16 @@
 ﻿// llm-engine-5090 -- Standalone Blackwell sm_120a CUDA + Zig Inference Engine
-// Supports both Qwen3.8-27B (Qwen3_5ForConditionalGeneration) and Inkling-2-Mini (Inkling2LoopForConditionalGeneration).
+// Supports both Qwen3.8-27B (Qwen3_5ForConditionalGeneration) and Inkling-2-Mini (Inkling2LoopForConditionalGeneration),
+// plus a built-in single-endpoint multi-model internal OpenAI router (`llm-engine-5090 router`).
 
 const std = @import("std");
 const constants = @import("constants.zig");
+const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
 const inkling2_engine_mod = @import("inkling2_engine.zig");
 const inkling2_server_mod = @import("inkling2_server.zig");
 const inkling2_vision_mod = @import("inkling2_vision.zig");
 const inkling2_weights_mod = @import("inkling2_weights.zig");
+const router_mod = @import("router.zig");
 const server_mod = @import("server.zig");
 const sys = @import("sys.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -32,12 +35,64 @@ fn is_inkling2_model(model_dir: []const u8) bool {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
-    if (argv.len < 3) {
+    if (argv.len < 2) {
         print_usage();
         return 1;
     }
 
     const command = std.mem.span(argv[1]);
+    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
+        print_usage();
+        return 0;
+    }
+
+    // Use yielding CUDA device sync instead of 100% CPU busy-spin!
+    _ = cuda.le5090_cuda_set_device_yield();
+
+    // Built-in single-endpoint multi-model OpenAI router
+    if (std.mem.eql(u8, command, "router")) {
+        var rcfg: router_mod.RouterConfig = .{};
+        var ai: usize = 2;
+        while (ai < argv.len) : (ai += 1) {
+            const arg = std.mem.span(argv[ai]);
+            if (std.mem.eql(u8, arg, "--host") and ai + 1 < argv.len) {
+                ai += 1;
+                rcfg.host = std.mem.span(argv[ai]);
+            } else if (std.mem.eql(u8, arg, "--port") and ai + 1 < argv.len) {
+                ai += 1;
+                rcfg.port = std.fmt.parseInt(u16, std.mem.span(argv[ai]), 10) catch 18080;
+            } else if (std.mem.eql(u8, arg, "--api-key") and ai + 1 < argv.len) {
+                ai += 1;
+                rcfg.api_key = std.mem.span(argv[ai]);
+            } else if (std.mem.eql(u8, arg, "--idle-unload") and ai + 1 < argv.len) {
+                ai += 1;
+                rcfg.idle_unload_sec = std.fmt.parseInt(u32, std.mem.span(argv[ai]), 10) catch 600;
+            } else if (std.mem.eql(u8, arg, "--preload") and ai + 1 < argv.len) {
+                ai += 1;
+                rcfg.preload_id = std.mem.span(argv[ai]);
+            } else if (std.mem.eql(u8, arg, "--co-resident")) {
+                rcfg.co_resident = true;
+            } else if (std.mem.eql(u8, arg, "--route") and ai + 1 < argv.len) {
+                ai += 1;
+                if (rcfg.route_count < router_mod.max_routes) {
+                    if (router_mod.parse_route_spec(std.mem.span(argv[ai]))) |entry| {
+                        rcfg.routes[rcfg.route_count] = entry;
+                        rcfg.route_count += 1;
+                    } else {
+                        sys.eprint("[router] Invalid --route spec: {s}\n", .{std.mem.span(argv[ai])});
+                        return 1;
+                    }
+                }
+            }
+        }
+        return router_mod.run_router_server(rcfg);
+    }
+
+    if (argv.len < 3) {
+        print_usage();
+        return 1;
+    }
+
     const model_directory = std.mem.span(argv[2]);
 
     var tokens_csv: []const u8 = "1,2,3";
@@ -45,6 +100,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var prompt_text: []const u8 = "";
     var prompt_file: []const u8 = "";
     var kv_str: []const u8 = "auto";
+    var swa_kv_str: []const u8 = "auto";
+    var mode_str: []const u8 = "auto";
     var host: []const u8 = "0.0.0.0";
     var model_name: []const u8 = "qwen3.8-27b";
     var model_name_explicit: bool = false;
@@ -69,7 +126,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var use_graphs: bool = true;
     var use_mtp: bool = true;
     var mtp_k: u32 = 4;
+    var mtp_k_explicit: bool = false;
+    var spec_threshold: f32 = 0.30;
     var embed_on_host: bool = false;
+    var offload_layers: u32 = 0;
     var raw_prompt: bool = false;
     var raw_thinking: bool = false;
     var has_tokens_arg: bool = false;
@@ -94,6 +154,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (std.mem.eql(u8, arg, "--kv") and arg_i + 1 < argv.len) {
             arg_i += 1;
             kv_str = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--swa-kv") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            swa_kv_str = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--mode") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            mode_str = std.mem.span(argv[arg_i]);
         } else if (std.mem.eql(u8, arg, "--host") and arg_i + 1 < argv.len) {
             arg_i += 1;
             host = std.mem.span(argv[arg_i]);
@@ -142,13 +208,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             ctx = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 8192;
         } else if (std.mem.eql(u8, arg, "--embed-host")) {
             embed_on_host = true;
+        } else if (std.mem.eql(u8, arg, "--offload-layers") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            offload_layers = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--no-graph")) {
             use_graphs = false;
         } else if (std.mem.eql(u8, arg, "--no-mtp")) {
             use_mtp = false;
         } else if (std.mem.eql(u8, arg, "--mtp-k") and arg_i + 1 < argv.len) {
             arg_i += 1;
-            mtp_k = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 3;
+            mtp_k = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 4;
+            mtp_k_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--spec-threshold") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            spec_threshold = std.fmt.parseFloat(f32, std.mem.span(argv[arg_i])) catch 0.30;
         } else if (std.mem.eql(u8, arg, "--image") and arg_i + 1 < argv.len) {
             arg_i += 1;
             image_path = std.mem.span(argv[arg_i]);
@@ -226,15 +299,34 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     else
         .fp8;
 
+    const swa_kv_format: constants.KVFormat = if (std.mem.eql(u8, swa_kv_str, "bf16"))
+        .bf16
+    else if (std.mem.eql(u8, swa_kv_str, "fp8"))
+        .fp8
+    else if (std.mem.eql(u8, swa_kv_str, "q4"))
+        .q4
+    else
+        .bf16; // auto -> lossless BF16 for SWA layers
+
     if (is_inkling2) {
+        const quant_mode: constants.QuantMode = if (std.mem.eql(u8, mode_str, "exact"))
+            .exact
+        else if (std.mem.eql(u8, mode_str, "fp8"))
+            .fp8
+        else if (std.mem.eql(u8, command, "logits") or std.mem.eql(u8, command, "kld"))
+            .exact
+        else
+            .fp8;
+
         var iweights: inkling2_weights_mod.Inkling2Weights = .{};
-        if (!iweights.load(model_directory, embed_on_host, ablation_path)) return 1;
+        if (!iweights.load_with_offload(model_directory, embed_on_host, ablation_path, quant_mode, offload_layers)) return 1;
         defer iweights.deinit();
 
         var iengine: inkling2_engine_mod.Inkling2Engine = .{};
-        iengine.init(&iweights, ctx, use_graphs, kv_format);
+        iengine.init(&iweights, ctx, use_graphs, kv_format, swa_kv_format);
         iengine.use_mtp = use_mtp;
-        iengine.mtp_k = mtp_k;
+        iengine.mtp_k = if (mtp_k_explicit) mtp_k else 7;
+        iengine.spec_threshold = spec_threshold;
         iengine.sample_params = .{
             .temperature = temperature,
             .top_p = top_p,
@@ -327,6 +419,54 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return 1;
         }
 
+        if (std.mem.eql(u8, command, "logits")) {
+            if (out_path.len == 0) return 1;
+            const vocab: usize = inkling2_weights_mod.unpadded_vocab_size;
+            const row_buf = sys.alloc_zeroed(f32, vocab);
+            defer sys.free_slice(f32, row_buf);
+            var pz: [1024]u8 = undefined;
+            @memcpy(pz[0..out_path.len], out_path);
+            pz[out_path.len] = 0;
+            const fd = sys.open(@ptrCast(&pz), sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, @as(c_uint, 0o644));
+            if (fd < 0) return 1;
+            defer _ = sys.close(fd);
+
+            const WC = struct {
+                fd: i32,
+                fn on_chunk(p: *anyopaque, _: usize, logits: []const f32, _: usize) bool {
+                    const self: *@This() = @ptrCast(@alignCast(p));
+                    const raw: []const u8 = @as([*]const u8, @ptrCast(logits.ptr))[0 .. logits.len * 4];
+                    return sys.write_all(self.fd, raw);
+                }
+            };
+            var wc: WC = .{ .fd = fd };
+            if (!iengine.eval_logits_streaming(prompt_ids_buf[0..prompt_len], row_buf, WC.on_chunk, @ptrCast(&wc))) return 1;
+            sys.print("[llm-engine-5090-inkling2-logits] wrote {d} x {d} (mode={s}) to {s}\n", .{ prompt_len, vocab, quant_mode.name(), out_path });
+            return 0;
+        }
+
+        if (std.mem.eql(u8, command, "kld")) {
+            if (ref_path.len == 0) return 1;
+            const vocab: usize = inkling2_weights_mod.unpadded_vocab_size;
+            const row_buf = sys.alloc_zeroed(f32, vocab);
+            defer sys.free_slice(f32, row_buf);
+            const ref_row = sys.alloc_zeroed(f32, vocab);
+            defer sys.free_slice(f32, ref_row);
+            var pz: [1024]u8 = undefined;
+            @memcpy(pz[0..ref_path.len], ref_path);
+            pz[ref_path.len] = 0;
+            const fd = sys.open(@ptrCast(&pz), sys.O_RDONLY);
+            if (fd < 0) return 1;
+            defer _ = sys.close(fd);
+
+            var kc: KldCollector = .{ .fd = fd, .ref_row = ref_row };
+            if (!iengine.eval_logits_streaming(prompt_ids_buf[0..prompt_len], row_buf, KldCollector.on_chunk, @ptrCast(&kc))) return 1;
+            const mean_kld = if (kc.n > 0) kc.sum_kld / @as(f64, @floatFromInt(kc.n)) else 0.0;
+            const t1 = if (kc.n > 0) 100.0 * @as(f64, @floatFromInt(kc.top1_match)) / @as(f64, @floatFromInt(kc.n)) else 0.0;
+            sys.print("[llm-engine-5090-inkling2-kld] mode={s} kv={s} n={d} mean_KLD={d:.6} top1={d:.2}%\n", .{ quant_mode.name(), kv_format.name(), kc.n, mean_kld, t1 });
+            return 0;
+        }
+
         const out_tokens = sys.alloc_zeroed(i32, max_tokens + 16);
         defer sys.free_slice(i32, out_tokens);
 
@@ -336,8 +476,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
             const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
             sys.print(
-                "[llm-engine-5090-inkling2-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (kv={s}, spec_avg={d:.2} tok/step)\n",
-                .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, kv_format.name(), avg_step },
+                "[llm-engine-5090-inkling2-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (mode={s}, kv={s}, spec_avg={d:.2} tok/step)\n",
+                .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, quant_mode.name(), kv_format.name(), avg_step },
             );
             print_token_csv("TOKENS:", out_tokens[0..res.tokens_generated]);
             print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
@@ -354,10 +494,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 const res = iengine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_ink_end_sampling, tokenizer.id_endoftext, null, null, out_tokens);
                 const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
                 const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+                const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
                 speeds[r] = tps;
                 last_prefill = res.prefill_ms;
                 if (r == 0) sample_len = res.tokens_generated;
-                sys.print("  run {d}/{d}: gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s\n", .{ r + 1, clamped_runs, res.tokens_generated, res.prefill_ms, res.decode_ms, tps });
+                sys.print("  run {d}/{d}: gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (spec_avg={d:.2})\n", .{ r + 1, clamped_runs, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, avg_step });
             }
             var si: usize = 1;
             while (si < clamped_runs) : (si += 1) {
@@ -367,7 +508,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 speeds[sj] = v;
             }
             const median: f64 = if (clamped_runs % 2 == 1) speeds[clamped_runs / 2] else 0.5 * (speeds[clamped_runs / 2 - 1] + speeds[clamped_runs / 2]);
-            sys.print("MEDIAN: {d:.2} tok/s | prefill={d:.2}ms | kv={s}\n", .{ median, last_prefill, kv_format.name() });
+            sys.print("MEDIAN: {d:.2} tok/s | prefill={d:.2}ms | mode={s} | kv={s}\n", .{ median, last_prefill, quant_mode.name(), kv_format.name() });
             print_decoded(&tokenizer, out_tokens[0..sample_len]);
             return 0;
         }
@@ -379,7 +520,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const use_embed_host: bool = embed_on_host or (ctx > 131072);
 
     var weights: weights_mod.Qwen38Weights = .{};
-    if (!weights.load(model_directory, use_embed_host, ablation_path)) return 1;
+    if (!weights.load_with_offload(model_directory, use_embed_host, ablation_path, offload_layers)) return 1;
     defer weights.deinit();
 
     var engine: engine_mod.Qwen38Engine = .{};
@@ -529,53 +670,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (fd < 0) return 1;
         defer _ = sys.close(fd);
 
-        const KC = struct {
-            fd: i32,
-            ref_row: []f32,
-            sum_kld: f64 = 0.0,
-            top1_match: usize = 0,
-            n: usize = 0,
-            fn on_chunk(p: *anyopaque, _: usize, logits: []const f32, _: usize) bool {
-                const self: *@This() = @ptrCast(@alignCast(p));
-                const row_bytes = self.ref_row.len * 4;
-                const dst: [*]u8 = @ptrCast(self.ref_row.ptr);
-                var got: usize = 0;
-                while (got < row_bytes) {
-                    const r = sys.read(self.fd, dst + got, row_bytes - got);
-                    if (r <= 0) return false;
-                    got += @intCast(r);
-                }
-                var mp: f64 = -1e30;
-                var mq: f64 = -1e30;
-                var argp: usize = 0;
-                var argq: usize = 0;
-                for (self.ref_row, logits, 0..) |rp, lq, idx| {
-                    if (rp > mp) { mp = rp; argp = idx; }
-                    if (lq > mq) { mq = lq; argq = idx; }
-                }
-                if (argp == argq) self.top1_match += 1;
-                var zp: f64 = 0.0;
-                var zq: f64 = 0.0;
-                for (self.ref_row, logits) |rp, lq| {
-                    zp += @exp(@as(f64, rp) - mp);
-                    zq += @exp(@as(f64, lq) - mq);
-                }
-                const lzp = @log(zp) + mp;
-                const lzq = @log(zq) + mq;
-                var kld: f64 = 0.0;
-                for (self.ref_row, logits) |rp, lq| {
-                    const lp = @as(f64, rp) - lzp;
-                    const lqf = @as(f64, lq) - lzq;
-                    const pv = @exp(lp);
-                    if (pv > 1e-12) kld += pv * (lp - lqf);
-                }
-                self.sum_kld += kld;
-                self.n += 1;
-                return true;
-            }
-        };
-        var kc: KC = .{ .fd = fd, .ref_row = ref_row };
-        if (!engine.eval_logits_streaming(prompt_ids_buf[0..prompt_len], row_buf, KC.on_chunk, @ptrCast(&kc))) return 1;
+        var kc: KldCollector = .{ .fd = fd, .ref_row = ref_row };
+        if (!engine.eval_logits_streaming(prompt_ids_buf[0..prompt_len], row_buf, KldCollector.on_chunk, @ptrCast(&kc))) return 1;
         const mean_kld = if (kc.n > 0) kc.sum_kld / @as(f64, @floatFromInt(kc.n)) else 0.0;
         const t1 = if (kc.n > 0) 100.0 * @as(f64, @floatFromInt(kc.top1_match)) / @as(f64, @floatFromInt(kc.n)) else 0.0;
         sys.print("[llm-engine-5090-kld] n={d} mean_KLD={d:.6} top1={d:.2}%\n", .{ kc.n, mean_kld, t1 });
@@ -685,6 +781,58 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     return 1;
 }
 
+const KldCollector = struct {
+    fd: i32,
+    ref_row: []f32,
+    sum_kld: f64 = 0.0,
+    top1_match: usize = 0,
+    n: usize = 0,
+    fn on_chunk(p: *anyopaque, _: usize, logits: []const f32, _: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(p));
+        const row_bytes = self.ref_row.len * 4;
+        const dst: [*]u8 = @ptrCast(self.ref_row.ptr);
+        var got: usize = 0;
+        while (got < row_bytes) {
+            const r = sys.read(self.fd, dst + got, row_bytes - got);
+            if (r <= 0) return false;
+            got += @intCast(r);
+        }
+        var mp: f64 = -1e30;
+        var mq: f64 = -1e30;
+        var argp: usize = 0;
+        var argq: usize = 0;
+        for (self.ref_row, logits, 0..) |rp, lq, idx| {
+            if (rp > mp) {
+                mp = rp;
+                argp = idx;
+            }
+            if (lq > mq) {
+                mq = lq;
+                argq = idx;
+            }
+        }
+        if (argp == argq) self.top1_match += 1;
+        var zp: f64 = 0.0;
+        var zq: f64 = 0.0;
+        for (self.ref_row, logits) |rp, lq| {
+            zp += @exp(@as(f64, rp) - mp);
+            zq += @exp(@as(f64, lq) - mq);
+        }
+        const lzp = @log(zp) + mp;
+        const lzq = @log(zq) + mq;
+        var kld: f64 = 0.0;
+        for (self.ref_row, logits) |rp, lq| {
+            const lp = @as(f64, rp) - lzp;
+            const lqf = @as(f64, lq) - lzq;
+            const pv = @exp(lp);
+            if (pv > 1e-12) kld += pv * (lp - lqf);
+        }
+        self.sum_kld += kld;
+        self.n += 1;
+        return true;
+    }
+};
+
 fn parse_csv_tokens(csv: []const u8, out: []i32) usize {
     var count: usize = 0;
     var pos: usize = 0;
@@ -746,14 +894,15 @@ fn print_decoded(tok: *const tokenizer_mod.Tokenizer, tokens: []const i32) void 
 
 fn print_usage() void {
     _ = sys.write_all(2,
-        "llm-engine-5090 ??Standalone Blackwell sm_120a CUDA + Zig Engine for Qwen3.8-27B\n\n" ++
+        "llm-engine-5090 -- Standalone Blackwell sm_120a CUDA + Zig Engine (Qwen3.8-27B & Inkling-2-Mini)\n\n" ++
             "Usage:\n" ++
-            "  llm-engine-5090 serve       <model_dir> [--host 0.0.0.0] [--port 8000] [--kv auto|bf16|fp8|q4] [--ctx 262144] [--temp 0.7] [--ablation PATH] [--model-name qwen3.8-27b] [--embed-host]\n" ++
-            "  llm-engine-5090 generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--image PATH] [--video PATH] [--fps 1.0] [--max-frames 32] [--kv q4] [--ctx 8192] [--max-tokens 256] [--effort none|low|medium|xhigh] [--ablation PATH]\n" ++
-            "  llm-engine-5090 bench       <model_dir> (--prompt TEXT | --tokens CSV) [--runs 5] [--max-tokens 128] [--kv q4] [--ctx 8192]\n" ++
+            "  llm-engine-5090 router      [--host 0.0.0.0] [--port 18080] [--co-resident] [--idle-unload 600] [--preload ID|all] [--route id=dir|mode=fp8|kv=q4|swa-kv=bf16|ctx=262144|offload=0|embed_host=0|ablation=PATH|aliases=a,b]...\n" ++
+            "  llm-engine-5090 serve       <model_dir> [--host 0.0.0.0] [--port 8000] [--mode exact|fp8] [--kv auto|bf16|fp8|q4] [--swa-kv auto|bf16|fp8|q4] [--ctx 262144] [--temp 0.7] [--ablation PATH] [--model-name NAME] [--embed-host] [--offload-layers N]\n" ++
+            "  llm-engine-5090 generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode exact|fp8] [--image PATH] [--video PATH] [--kv q4] [--swa-kv auto|bf16|fp8|q4] [--ctx 8192] [--max-tokens 256] [--effort none|low|medium|xhigh] [--ablation PATH]\n" ++
+            "  llm-engine-5090 bench       <model_dir> (--prompt TEXT | --tokens CSV) [--mode exact|fp8] [--runs 5] [--max-tokens 128] [--kv q4] [--swa-kv auto|bf16|fp8|q4] [--ctx 8192]\n" ++
             "  llm-engine-5090 dump-writes <model_dir> --prompt-file <jsonl> --out <writes.bin> [--effort none|medium]\n" ++
-            "  llm-engine-5090 logits      <model_dir> (--prompt TEXT | --tokens-file PATH) --out <file.bin>\n" ++
-            "  llm-engine-5090 kld         <model_dir> (--prompt TEXT | --tokens-file PATH) --ref <file.bin> [--ablation PATH]\n" ++
+            "  llm-engine-5090 logits      <model_dir> (--prompt TEXT | --tokens-file PATH) --out <file.bin> [--mode exact|fp8]\n" ++
+            "  llm-engine-5090 kld         <model_dir> (--prompt TEXT | --tokens-file PATH) --ref <file.bin> [--mode exact|fp8] [--ablation PATH]\n" ++
             "  llm-engine-5090 tokenize    <model_dir> --prompt TEXT [--raw]\n",
     );
 }

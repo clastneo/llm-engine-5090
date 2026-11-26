@@ -55,7 +55,12 @@ pub const SafetensorsFile = struct {
         if (self.base) |b| {
             _ = sys.munmap(@ptrCast(@constCast(b)), @intCast(self.file_len));
         }
-        if (self.fd >= 0) _ = sys.close(self.fd);
+        if (self.fd >= 0) {
+            // Release Linux page cache for weight shards immediately after GPU upload
+            // so 17-20 GiB of dead safetensors pages don't bloat WSL2 vmmemWSL / Windows RAM!
+            _ = sys.posix_fadvise(self.fd, 0, 0, sys.POSIX_FADV_DONTNEED);
+            _ = sys.close(self.fd);
+        }
         self.* = .{};
     }
 

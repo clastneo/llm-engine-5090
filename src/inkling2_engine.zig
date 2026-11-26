@@ -1,11 +1,13 @@
 // Clean-room 48-Effective-Layer Inference Engine for Inkling-2-Mini (Inkling2LoopForConditionalGeneration).
 // Features:
 // - Full 24 physical -> 48 effective looped MoE architecture (3 passes over core L6..17)
-// - 8 Global KV caches (up to 512K Group-32 Asym Q4 / FP8 / BF16) + 40 SWA 1024-ring KV caches
-// - 48 x 4 causal SConv states (Static + Global Dynamic SConv)
-// - CUDA Graph capture for B=1 decode (zero host overhead across all 48 effective layers!)
-// - Fast chunked prefill (B <= 256) with cuBLAS BF16 Tensor Core GEMMs + GPU-grouped MoE
-// - Optional 48-visit Runtime Fisher-LDA Ablation
+// - BF16 (exact) & Blackwell TC FP8 (fp8) dense/unembed projections with 100% official NVFP4/MXFP8 MoE
+// - 8 Global KV caches (up to 512K Group-32 Asym Q4 / FP8 / BF16) + 40 SWA 2048-ring KV caches (GQA=3 grouped!)
+// - Official DSpark 3-Layer NVFP4 Block Drafter + Folded Markov RNN Head + CUDA-graphed B=2..8 Verify
+// - Exact Leviathan/Chen Stochastic Rejection Sampling (100% lossless at T > 0!)
+// - O(1) Prompt-Lookup Speculative Drafting (both T = 0 and T > 0) + Adaptive Draft Width
+// - Host-RAM 12-Checkpoint Swarm Prefix KV + SConv + DSpark Cache + In-Place Session Upgrade & 4K Shield (0 extra VRAM!)
+// - Optional 48-visit Runtime Fisher-LDA Ablation + 23L ViT Vision Embeddings
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -19,15 +21,159 @@ const arena_mod = @import("arena.zig");
 pub const prefill_chunk_max: u32 = 256;
 pub const spec_max_batch: u32 = 8;
 const max_attn_res_blocks: u32 = 4;
+pub const prefix_checkpoints_max: usize = 12;
+const prefix_shield_max_slots: usize = 10;
+const prefix_shield_tokens: usize = 4096;
+const prefix_cache_max_bytes: usize = 6 * 1024 * 1024 * 1024; // 6 GiB host-RAM ceiling for swarm prefix cache
+
+const PromptLookupIndex = struct {
+    const table_size: usize = 65536;
+    const table_mask: usize = table_size - 1;
+    const empty_slot: u32 = 0xFFFFFFFF;
+
+    buckets: []u32 = &.{},
+    next_link: []u32 = &.{},
+    indexed_len: usize = 0,
+
+    fn init(max_seq: u32) PromptLookupIndex {
+        const b = sys.alloc_zeroed(u32, table_size);
+        @memset(b, empty_slot);
+        const nl = sys.alloc_zeroed(u32, max_seq);
+        @memset(nl, empty_slot);
+        return .{ .buckets = b, .next_link = nl, .indexed_len = 0 };
+    }
+
+    fn deinit(self: *PromptLookupIndex) void {
+        if (self.buckets.len > 0) sys.free_slice(u32, self.buckets);
+        if (self.next_link.len > 0) sys.free_slice(u32, self.next_link);
+        self.* = .{};
+    }
+
+    fn reset(self: *PromptLookupIndex) void {
+        if (self.buckets.len > 0) @memset(self.buckets, empty_slot);
+        self.indexed_len = 0;
+    }
+
+    inline fn hash4(a: i32, b: i32, c: i32, d: i32) usize {
+        var h: u64 = @as(u64, @bitCast(@as(i64, a))) *% 0x9e3779b97f4a7c15;
+        h ^= @as(u64, @bitCast(@as(i64, b))) *% 0xbf58476d1ce4e5b9;
+        h ^= @as(u64, @bitCast(@as(i64, c))) *% 0x94d049bb133111eb;
+        h ^= @as(u64, @bitCast(@as(i64, d))) *% 0xd6e8feb86659fd93;
+        h ^= h >> 33;
+        return @intCast(h & table_mask);
+    }
+
+    fn index_upto(self: *PromptLookupIndex, history: []const i32, len: usize) void {
+        if (self.buckets.len == 0 or len < 4) return;
+        const limit = @min(len, self.next_link.len);
+        var p: usize = if (self.indexed_len >= 4) self.indexed_len else 3;
+        while (p < limit) : (p += 1) {
+            const h = hash4(history[p - 3], history[p - 2], history[p - 1], history[p]);
+            self.next_link[p] = self.buckets[h];
+            self.buckets[h] = @intCast(p);
+        }
+        self.indexed_len = limit;
+    }
+
+    fn lookup(
+        self: *const PromptLookupIndex,
+        history: []const i32,
+        hist_len: usize,
+        min_match_len: usize,
+        max_k: usize,
+        out_draft: []i32,
+    ) usize {
+        // SuffixDecoding (NeurIPS 2025) variable-length longest-match suffix lookup:
+        // Scans hash chain for the LONGEST suffix match (>= min_match_len, up to 24 tokens),
+        // preferring longer matches first and more recent matches on ties!
+        if (self.buckets.len == 0 or hist_len < @max(min_match_len, 4) or max_k == 0) return 0;
+        const tip = hist_len - 1;
+        const h = hash4(history[tip - 3], history[tip - 2], history[tip - 1], history[tip]);
+        var cand = self.buckets[h];
+        var probes: u32 = 0;
+        var best_len: usize = 0;
+        var best_start: usize = 0;
+        const max_check: usize = @min(24, hist_len);
+        while (cand != empty_slot and probes < 48) : (probes += 1) {
+            const cpos: usize = cand;
+            cand = self.next_link[cpos];
+            if (cpos >= tip or cpos + 1 < min_match_len) continue;
+            var mlen: usize = 0;
+            const lim = @min(max_check, cpos + 1);
+            while (mlen < lim and history[cpos - mlen] == history[tip - mlen]) : (mlen += 1) {}
+            if (mlen >= min_match_len and mlen > best_len) {
+                const start = cpos + 1;
+                if (start < hist_len) {
+                    best_len = mlen;
+                    best_start = start;
+                    if (best_len >= max_check) break;
+                }
+            }
+        }
+        if (best_len >= min_match_len) {
+            const avail = @min(max_k, hist_len - best_start);
+            if (avail > 0) {
+                @memcpy(out_draft[0..avail], history[best_start .. best_start + avail]);
+                return avail;
+            }
+        }
+        return 0;
+    }
+};
+
+const PrefixCheckpoint = struct {
+    valid: bool = false,
+    len: usize = 0,
+    last_used_seq: u64 = 0,
+    shielded: bool = false,
+    host_bytes: usize = 0,
+    tokens: []i32 = &.{},
+    conv_buf: []u8 = &.{},
+    swa_k: [iw.swa_effective_count][]u8 = @splat(&.{}),
+    swa_v: [iw.swa_effective_count][]u8 = @splat(&.{}),
+    swa_ks: [iw.swa_effective_count][]u8 = @splat(&.{}),
+    swa_vs: [iw.swa_effective_count][]u8 = @splat(&.{}),
+    global_k: [iw.global_effective_count][]u8 = @splat(&.{}),
+    global_v: [iw.global_effective_count][]u8 = @splat(&.{}),
+    global_ks: [iw.global_effective_count][]u8 = @splat(&.{}),
+    global_vs: [iw.global_effective_count][]u8 = @splat(&.{}),
+    ds_k: [iw.mtp_layer_count][]u8 = @splat(&.{}),
+    ds_v: [iw.mtp_layer_count][]u8 = @splat(&.{}),
+    ds_ks: [iw.mtp_layer_count][]u8 = @splat(&.{}),
+    ds_vs: [iw.mtp_layer_count][]u8 = @splat(&.{}),
+    ds_f_ring: []u8 = &.{},
+
+    fn deinit(self: *PrefixCheckpoint) void {
+        if (self.tokens.len > 0) sys.free_slice(i32, self.tokens);
+        if (self.conv_buf.len > 0) sys.free_slice(u8, self.conv_buf);
+        for (&self.swa_k) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.swa_v) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.swa_ks) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.swa_vs) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.global_k) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.global_v) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.global_ks) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.global_vs) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.ds_k) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.ds_v) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.ds_ks) |s| if (s.len > 0) sys.free_slice(u8, s);
+        for (&self.ds_vs) |s| if (s.len > 0) sys.free_slice(u8, s);
+        if (self.ds_f_ring.len > 0) sys.free_slice(u8, self.ds_f_ring);
+        self.* = .{};
+    }
+};
 
 pub const Inkling2Engine = struct {
     weights: *const iw.Inkling2Weights = undefined,
     kv_format: constants.KVFormat = .q4,
+    swa_kv_format: constants.KVFormat = .bf16,
     max_seq: u32 = 8192,
     use_graphs: bool = true,
     use_mtp: bool = true,
-    mtp_k: u32 = 6,
+    mtp_k: u32 = 7,
+    spec_threshold: f32 = 0.30, // Cumulative DSpark confidence cutoff (<=0 disables early cutoff)
     cur_pos: u32 = 0,
+    has_dspark: bool = false,
 
     sample_params: qe.SampleParams = .{},
 
@@ -36,11 +182,21 @@ pub const Inkling2Engine = struct {
     decode_graph_greedy: ?*anyopaque = null,
     decode_graph_stoch: ?*anyopaque = null,
     verify_graphs_greedy: [spec_max_batch + 1]?*anyopaque = @splat(null),
+    verify_graphs_stoch: [spec_max_batch + 1]?*anyopaque = @splat(null),
+    dspark_draft_graphs_greedy: [spec_max_batch]?*anyopaque = @splat(null),
+    dspark_draft_graphs_stoch: [spec_max_batch]?*anyopaque = @splat(null),
+    dspark_step_graphs_greedy: [spec_max_batch]?*anyopaque = @splat(null),
+    dspark_step_graphs_stoch: [spec_max_batch]?*anyopaque = @splat(null),
 
     // Device control scalars
     d_pos: *i32 = undefined,
     d_tokens: [*]i32 = undefined, // [prefill_chunk_max]
     d_out_tokens: [*]i32 = undefined, // [8]
+    d_anchor: *i32 = undefined,
+    d_drafts: [*]i32 = undefined, // [8]
+    d_accepted: [*]i32 = undefined, // [8]
+    d_num_acc: *i32 = undefined,
+    d_draft_is_delta: *i32 = undefined,
     d_sample_cfg: *cuda.CSampleConfig = undefined,
 
     // 48 effective layers x 4 conv states (contiguous block for 1-call memset reset + 0.003ms rollback!)
@@ -52,7 +208,7 @@ pub const Inkling2Engine = struct {
     attn_conv_states: [iw.effective_layers][*]f32 = undefined, // [3 * 2304]
     mlp_conv_states: [iw.effective_layers][*]f32 = undefined, // [3 * 2304]
 
-    // KV caches: 8 global (max_seq) + 40 SWA (1024 ring)
+    // KV caches: 8 global (max_seq) + 40 SWA (2048 ring)
     eff_is_global: [iw.effective_layers]bool = @splat(false),
     eff_kv_idx: [iw.effective_layers]u32 = @splat(0),
     global_k: [iw.global_effective_count]*anyopaque = undefined,
@@ -63,6 +219,21 @@ pub const Inkling2Engine = struct {
     swa_v: [iw.swa_effective_count]*anyopaque = undefined,
     swa_ks: [iw.swa_effective_count]?*anyopaque = @splat(null),
     swa_vs: [iw.swa_effective_count]?*anyopaque = @splat(null),
+
+    // DSpark 3-layer drafter caches & scratch (allocated when weights.dspark.loaded != 0)
+    ds_k: [iw.mtp_layer_count]?*anyopaque = @splat(null),
+    ds_v: [iw.mtp_layer_count]?*anyopaque = @splat(null),
+    ds_ks: [iw.mtp_layer_count]?*anyopaque = @splat(null),
+    ds_vs: [iw.mtp_layer_count]?*anyopaque = @splat(null),
+    ds_cap: [iw.mtp_layer_count]i32 = @splat(0),
+    d_ds_taps: ?[*]f32 = null, // [4, prefill_chunk_max, H]
+    d_ds_mix_h: ?*anyopaque = null, // [3, prefill_chunk_max, H] FP16
+    d_ds_kv_tmp: ?[*]f32 = null, // [8, 2 * kv_dim]
+    d_ds_f_ring: ?[*]f32 = null, // [16, H]
+    d_ds_ws: ?[*]f32 = null, // [320000 + 7 * Vd]
+    d_ds_draft_probs: ?[*]f32 = null, // [7 * Vd]
+    d_ds_draft_q_sel: ?[*]f32 = null, // [7]
+    d_ds_conf: ?[*]f32 = null, // [7]
 
     // Activations & scratch (sized for prefill_chunk_max = 256)
     d_x: [*]f32 = undefined, // [B, 2304]
@@ -89,8 +260,9 @@ pub const Inkling2Engine = struct {
     d_rel_bias: [*]f32 = undefined, // [B, 24, 1024]
     d_attn_o_h: *anyopaque = undefined, // [B, 3072] FP16
     d_y: [*]f32 = undefined, // [B, 2304]
-    d_split_buf: [*]f32 = undefined, // [8 * 24 * 64 * 130]
-    d_bf16_scratch: *anyopaque = undefined, // [3 * B * 2 * H] BF16 (cuBLAS + 3-way QKV msg_gate)
+    d_split_buf: [*]f32 = undefined, // [8 * 24 * 64 * 132]
+    d_bf16_scratch: *anyopaque = undefined, // [3 * B * 2 * H] BF16
+    d_w_bf16_scratch: *anyopaque = undefined, // [3072 * 2304] BF16 (14.16 MiB for FP8 prefill dequant)
     d_mg_z: [*]f32 = undefined, // [3 * B * 64]
     d_mg_out: [*]f32 = undefined, // [3 * B * H]
     d_router_logits: [*]f32 = undefined, // [B * 128]
@@ -103,14 +275,45 @@ pub const Inkling2Engine = struct {
     d_sorted_pairs: [*]i32 = undefined, // [B * 8]
 
     // LM Head / Sampler scratch
-    d_logits: [*]f32 = undefined, // [200058]
+    d_logits: [*]f32 = undefined, // [8 * 200058] for batched stochastic verify!
     d_lm_val: [*]f32 = undefined, // [8 * 1024]
     d_lm_idx: [*]i32 = undefined, // [8 * 1024]
 
-    // Pinned host staging
+    // Pinned host staging & O(1) prompt lookup
     h_tok_in: [*]i32 = undefined,
-    h_tok_out: [*]i32 = undefined,
+    h_tok_out: [*]i32 = undefined, // [16]: [0..7] tokens, [8] num_acc
+    h_ds_conf: [*]f32 = undefined, // [8]: DSpark per-step top-1 confidence for dynamic cutoff
     h_history: []i32 = &.{},
+    lookup_idx: PromptLookupIndex = .{},
+
+    // Host-RAM 12-Checkpoint Swarm Prefix KV + SConv + DSpark Cache
+    prefix_cache_enabled: bool = false,
+    prefix_seq: u64 = 0,
+    prefix_cached_tokens_last: usize = 0,
+    prefix_cache_hits: u64 = 0,
+    prefix_cache_misses: u64 = 0,
+    prefix_cached_tokens_total: u64 = 0,
+    checkpoints: [prefix_checkpoints_max]PrefixCheckpoint = @splat(.{}),
+
+    pub fn prefix_cache_used_slots(self: *const Inkling2Engine) usize {
+        var used: usize = 0;
+        for (&self.checkpoints) |*cp| {
+            if (cp.valid) used += 1;
+        }
+        return used;
+    }
+
+    pub fn prefix_cache_host_bytes(self: *const Inkling2Engine) usize {
+        var total: usize = 0;
+        for (&self.checkpoints) |*cp| {
+            if (cp.valid) total += cp.host_bytes;
+        }
+        return total;
+    }
+
+    pub fn clear_prefix_cache(self: *Inkling2Engine) void {
+        for (&self.checkpoints) |*cp| cp.deinit();
+    }
 
     pub fn init(
         self: *Inkling2Engine,
@@ -118,16 +321,19 @@ pub const Inkling2Engine = struct {
         max_seq: u32,
         use_graphs: bool,
         kv_format: constants.KVFormat,
+        swa_kv_format: constants.KVFormat,
     ) void {
+        const has_ds = (weights.dspark.loaded != 0);
         self.* = .{
             .weights = weights,
             .kv_format = kv_format,
+            .swa_kv_format = swa_kv_format,
             .max_seq = max_seq,
             .use_graphs = use_graphs,
+            .has_dspark = has_ds,
         };
         sys.check_cuda(cuda.le5090_cuda_stream_create(&self.stream));
 
-        // Build effective layer -> global/swa KV mapping
         var g_i: u32 = 0;
         var s_i: u32 = 0;
         var eff: u32 = 0;
@@ -148,8 +354,15 @@ pub const Inkling2Engine = struct {
 
         const g_data_bytes = kv_data_bytes(max_seq, kv_format);
         const g_scale_bytes = kv_scale_bytes(max_seq, kv_format);
-        const swa_data_bytes = kv_data_bytes(iw.swa_ring_cap, kv_format);
-        const swa_scale_bytes = kv_scale_bytes(iw.swa_ring_cap, kv_format);
+        const swa_data_bytes = kv_data_bytes(iw.swa_ring_cap, swa_kv_format);
+        const swa_scale_bytes = kv_scale_bytes(iw.swa_ring_cap, swa_kv_format);
+
+        const ds_local_bytes = kv_data_bytes(iw.dspark_local_ring_cap, .bf16);
+        const ds_global_cap: u32 = max_seq;
+        const ds_global_data_bytes = kv_data_bytes(ds_global_cap, kv_format);
+        const ds_global_scale_bytes = kv_scale_bytes(ds_global_cap, kv_format);
+        const ds_vd: u64 = if (has_ds) @intCast(weights.dspark.draft_vocab_size) else 0;
+        const ds_ws_floats: u64 = 320_000 + 7 * ds_vd;
 
         const kv_conv_each = align256(@as(u64, iw.kv_dim) * 3 * 4);
         const h_conv_each = align256(@as(u64, iw.hidden_dim) * 3 * 4);
@@ -163,12 +376,30 @@ pub const Inkling2Engine = struct {
         total += align256(4); // d_pos
         total += align256(B * 4); // d_tokens
         total += align256(8 * 4); // d_out_tokens
+        total += align256(4); // d_anchor
+        total += align256(8 * 4); // d_drafts
+        total += align256(8 * 4); // d_accepted
+        total += align256(4); // d_num_acc
+        total += align256(4); // d_draft_is_delta
         total += align256(@sizeOf(cuda.CSampleConfig));
         total += conv_tot;
-        total += align256(spec_max_batch * conv_tot); // conv_hist_base (30.4 MiB)
+        total += align256(spec_max_batch * conv_tot);
 
         total += @as(u64, iw.global_effective_count) * (align256(g_data_bytes) * 2 + align256(g_scale_bytes) * 2);
         total += @as(u64, iw.swa_effective_count) * (align256(swa_data_bytes) * 2 + align256(swa_scale_bytes) * 2);
+
+        if (has_ds) {
+            total += align256(ds_local_bytes) * 4; // L0 & L2 local BF16 K+V
+            total += align256(ds_global_data_bytes) * 2 + align256(ds_global_scale_bytes) * 2; // L1 global K+V
+            total += align256(4 * B * H * 4); // d_ds_taps
+            total += align256(3 * B * H * 2); // d_ds_mix_h
+            total += align256(8 * 2 * iw.kv_dim * 4); // d_ds_kv_tmp
+            total += align256(16 * H * 4); // d_ds_f_ring
+            total += align256(ds_ws_floats * 4); // d_ds_ws
+            total += align256(7 * ds_vd * 4); // d_ds_draft_probs
+            total += align256(7 * 4); // d_ds_draft_q_sel
+            total += align256(7 * 4); // d_ds_conf
+        }
 
         total += align256(B * H * 4); // d_x
         total += align256(max_attn_res_blocks * B * H * 4); // d_block_states
@@ -186,17 +417,18 @@ pub const Inkling2Engine = struct {
         total += align256(B * iw.q_dim * 2); // d_attn_o_h
         total += align256(B * H * 4); // d_y
         total += align256(8 * iw.num_heads * iw.split_k * (iw.head_dim + 4) * 4); // d_split_buf
-        total += align256(3 * B * (2 * H) * 2); // d_bf16_scratch ([3*B, 4608] BF16)
+        total += align256(3 * B * (2 * H) * 2); // d_bf16_scratch
+        total += align256(@as(u64, iw.q_dim) * H * 2); // d_w_bf16_scratch (14.16 MiB)
         total += align256(3 * B * iw.gate_rank * 4); // d_mg_z
         total += align256(3 * B * H * 4); // d_mg_out
         total += align256(B * iw.num_experts * 4); // d_router_logits
 
         total += align256(B * iw.top_k * 4) * 2; // d_topk_ids, d_topk_weights
         total += align256(B * iw.top_k * iw.intermediate_dim * 2); // d_inter_h
-        total += align256(129 * 4); // d_exp_offsets
+        total += align256(260 * 4); // d_exp_offsets[129] + num_active[1] + active_experts[128]
         total += align256(B * iw.top_k * 4); // d_sorted_pairs
 
-        total += align256(@as(u64, iw.unpadded_vocab_size) * 4); // d_logits
+        total += align256(@as(u64, spec_max_batch) * iw.unpadded_vocab_size * 4); // d_logits [8, 200058]
         total += align256(8 * iw.lm_head_blocks * 4) * 2; // d_lm_val, d_lm_idx
 
         self.arena = arena_mod.GpuArena.init(total);
@@ -204,9 +436,13 @@ pub const Inkling2Engine = struct {
         self.d_pos = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
         self.d_tokens = self.arena.alloc_many(i32, prefill_chunk_max);
         self.d_out_tokens = self.arena.alloc_many(i32, 8);
+        self.d_anchor = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
+        self.d_drafts = self.arena.alloc_many(i32, 8);
+        self.d_accepted = self.arena.alloc_many(i32, 8);
+        self.d_num_acc = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
+        self.d_draft_is_delta = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
         self.d_sample_cfg = @ptrCast(@alignCast(self.arena.alloc_raw(@sizeOf(cuda.CSampleConfig))));
 
-        // Conv states contiguous block + 8-step rollback history
         const conv_start = self.arena.used;
         self.conv_base = @ptrCast(self.arena.base.? + conv_start);
         var e: u32 = 0;
@@ -219,7 +455,6 @@ pub const Inkling2Engine = struct {
         sys.check(self.arena.used - conv_start == conv_tot);
         self.conv_hist_base = @ptrCast(self.arena.alloc_raw(spec_max_batch * conv_tot));
 
-        // Global KV caches
         var gi: u32 = 0;
         while (gi < iw.global_effective_count) : (gi += 1) {
             self.global_k[gi] = self.arena.alloc_raw(g_data_bytes);
@@ -229,7 +464,6 @@ pub const Inkling2Engine = struct {
                 self.global_vs[gi] = self.arena.alloc_raw(g_scale_bytes);
             }
         }
-        // SWA 1024-ring KV caches
         var si: u32 = 0;
         while (si < iw.swa_effective_count) : (si += 1) {
             self.swa_k[si] = self.arena.alloc_raw(swa_data_bytes);
@@ -240,7 +474,33 @@ pub const Inkling2Engine = struct {
             }
         }
 
-        // Activations
+        if (has_ds) {
+            var dl: u32 = 0;
+            while (dl < iw.mtp_layer_count) : (dl += 1) {
+                if (iw.is_dspark_local_layer(dl)) {
+                    self.ds_cap[dl] = @intCast(iw.dspark_local_ring_cap);
+                    self.ds_k[dl] = self.arena.alloc_raw(ds_local_bytes);
+                    self.ds_v[dl] = self.arena.alloc_raw(ds_local_bytes);
+                } else {
+                    self.ds_cap[dl] = @intCast(ds_global_cap);
+                    self.ds_k[dl] = self.arena.alloc_raw(ds_global_data_bytes);
+                    self.ds_v[dl] = self.arena.alloc_raw(ds_global_data_bytes);
+                    if (ds_global_scale_bytes > 0) {
+                        self.ds_ks[dl] = self.arena.alloc_raw(ds_global_scale_bytes);
+                        self.ds_vs[dl] = self.arena.alloc_raw(ds_global_scale_bytes);
+                    }
+                }
+            }
+            self.d_ds_taps = self.arena.alloc_many(f32, 4 * prefill_chunk_max * iw.hidden_dim);
+            self.d_ds_mix_h = self.arena.alloc_raw(3 * B * H * 2);
+            self.d_ds_kv_tmp = self.arena.alloc_many(f32, 8 * 2 * iw.kv_dim);
+            self.d_ds_f_ring = self.arena.alloc_many(f32, 16 * iw.hidden_dim);
+            self.d_ds_ws = self.arena.alloc_many(f32, @intCast(ds_ws_floats));
+            self.d_ds_draft_probs = self.arena.alloc_many(f32, @intCast(7 * ds_vd));
+            self.d_ds_draft_q_sel = self.arena.alloc_many(f32, 7);
+            self.d_ds_conf = self.arena.alloc_many(f32, 7);
+        }
+
         self.d_x = self.arena.alloc_many(f32, prefill_chunk_max * iw.hidden_dim);
         self.d_block_states = self.arena.alloc_many(f32, max_attn_res_blocks * prefill_chunk_max * iw.hidden_dim);
         self.d_pre_loop_h = self.arena.alloc_many(f32, prefill_chunk_max * iw.hidden_dim);
@@ -267,6 +527,7 @@ pub const Inkling2Engine = struct {
         self.d_y = self.arena.alloc_many(f32, prefill_chunk_max * iw.hidden_dim);
         self.d_split_buf = self.arena.alloc_many(f32, 8 * iw.num_heads * iw.split_k * (iw.head_dim + 4));
         self.d_bf16_scratch = self.arena.alloc_raw(3 * B * (2 * H) * 2);
+        self.d_w_bf16_scratch = self.arena.alloc_raw(@as(u64, iw.q_dim) * H * 2);
         self.d_mg_z = self.arena.alloc_many(f32, 3 * prefill_chunk_max * iw.gate_rank);
         self.d_mg_out = self.arena.alloc_many(f32, 3 * prefill_chunk_max * iw.hidden_dim);
         self.d_router_logits = self.arena.alloc_many(f32, prefill_chunk_max * iw.num_experts);
@@ -274,10 +535,10 @@ pub const Inkling2Engine = struct {
         self.d_topk_ids = self.arena.alloc_many(i32, prefill_chunk_max * iw.top_k);
         self.d_topk_weights = self.arena.alloc_many(f32, prefill_chunk_max * iw.top_k);
         self.d_inter_h = self.arena.alloc_raw(B * iw.top_k * iw.intermediate_dim * 2);
-        self.d_exp_offsets = self.arena.alloc_many(i32, 129);
+        self.d_exp_offsets = self.arena.alloc_many(i32, 260);
         self.d_sorted_pairs = self.arena.alloc_many(i32, prefill_chunk_max * iw.top_k);
 
-        self.d_logits = self.arena.alloc_many(f32, iw.unpadded_vocab_size);
+        self.d_logits = self.arena.alloc_many(f32, spec_max_batch * iw.unpadded_vocab_size);
         self.d_lm_val = self.arena.alloc_many(f32, 8 * iw.lm_head_blocks);
         self.d_lm_idx = self.arena.alloc_many(i32, 8 * iw.lm_head_blocks);
 
@@ -285,35 +546,64 @@ pub const Inkling2Engine = struct {
 
         var hp_in: ?*anyopaque = null;
         var hp_out: ?*anyopaque = null;
-        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&hp_in, 8 * 4, 0));
-        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&hp_out, 8 * 4, 0));
+        var hp_conf: ?*anyopaque = null;
+        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&hp_in, 16 * 4, 0));
+        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&hp_out, 16 * 4, 0));
+        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&hp_conf, 8 * 4, 0));
         self.h_tok_in = @ptrCast(@alignCast(hp_in.?));
         self.h_tok_out = @ptrCast(@alignCast(hp_out.?));
+        self.h_ds_conf = @ptrCast(@alignCast(hp_conf.?));
         self.h_history = sys.alloc_zeroed(i32, max_seq);
+        self.lookup_idx = PromptLookupIndex.init(max_seq);
 
         const kv_gib = @as(f64, @floatFromInt(@as(u64, iw.global_effective_count) * (g_data_bytes + g_scale_bytes) * 2 +
             @as(u64, iw.swa_effective_count) * (swa_data_bytes + swa_scale_bytes) * 2)) / (1024.0 * 1024.0 * 1024.0);
         sys.print(
-            "[inkling2-engine] Init OK (max_seq={d}, kv={s}, kv_vram={d:.2} GiB, total_arena={d:.2} GiB, graphs={s})\n",
+            "[inkling2-engine] Init OK (max_seq={d}, kv={s}, swa_kv={s}, kv_vram={d:.2} GiB, total_arena={d:.2} GiB, graphs={s}, dspark={s})\n",
             .{
                 max_seq,
                 kv_format.name(),
+                swa_kv_format.name(),
                 kv_gib,
                 @as(f64, @floatFromInt(self.arena.cap)) / (1024.0 * 1024.0 * 1024.0),
                 if (use_graphs) "ON" else "OFF",
+                if (has_ds) "ON" else "OFF",
             },
         );
     }
 
+    pub fn enable_prefix_cache(self: *Inkling2Engine) void {
+        self.prefix_cache_enabled = true;
+    }
+
     pub fn deinit(self: *Inkling2Engine) void {
+        if (self.stream) |s| _ = cuda.le5090_cuda_stream_sync(s);
+        for (&self.checkpoints) |*cp| cp.deinit();
         if (self.decode_graph_greedy) |g| _ = cuda.le5090_cuda_graph_destroy(g);
         if (self.decode_graph_stoch) |g| _ = cuda.le5090_cuda_graph_destroy(g);
         for (&self.verify_graphs_greedy) |*vg| {
             if (vg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
         }
+        for (&self.verify_graphs_stoch) |*vg| {
+            if (vg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        }
+        for (&self.dspark_draft_graphs_greedy) |*dg| {
+            if (dg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        }
+        for (&self.dspark_draft_graphs_stoch) |*dg| {
+            if (dg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        }
+        for (&self.dspark_step_graphs_greedy) |*sg| {
+            if (sg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        }
+        for (&self.dspark_step_graphs_stoch) |*sg| {
+            if (sg.*) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        }
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_in));
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_out));
+        _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_ds_conf));
         sys.free_slice(i32, self.h_history);
+        self.lookup_idx.deinit();
         self.arena.deinit();
         if (self.stream) |s| _ = cuda.le5090_cuda_stream_destroy(s);
         self.* = .{};
@@ -329,6 +619,257 @@ pub const Inkling2Engine = struct {
         self.cur_pos = 0;
         sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(self.d_pos), 0, 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_memset_async(self.conv_base, 0, @intCast(self.conv_total_bytes), self.stream));
+        if (self.d_ds_f_ring) |fr| {
+            sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(fr), 0, 16 * iw.hidden_dim * 4, self.stream));
+        }
+    }
+
+    fn try_restore_prefix(self: *Inkling2Engine, prompt: []const i32) usize {
+        if (!self.prefix_cache_enabled or prompt.len < 64) return 0;
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (&self.checkpoints, 0..) |*cp, i| {
+            if (!cp.valid or cp.len >= prompt.len) continue;
+            // Must match the ENTIRE saved checkpoint (SWA/SConv state is exact at cp.len!)
+            if (cp.len > best_len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt[0..cp.len])) {
+                best_len = cp.len;
+                best_idx = i;
+            }
+        }
+        const idx = best_idx orelse {
+            self.prefix_cache_misses += 1;
+            return 0;
+        };
+        var cp = &self.checkpoints[idx];
+        self.prefix_seq += 1;
+        cp.last_used_seq = self.prefix_seq;
+        self.prefix_cache_hits += 1;
+        self.prefix_cached_tokens_total += cp.len;
+
+        const s = self.stream;
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.conv_base, @ptrCast(cp.conv_buf.ptr), cp.conv_buf.len, s));
+
+        var si: u32 = 0;
+        while (si < iw.swa_effective_count) : (si += 1) {
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_k[si], @ptrCast(cp.swa_k[si].ptr), cp.swa_k[si].len, s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_v[si], @ptrCast(cp.swa_v[si].ptr), cp.swa_v[si].len, s));
+            if (self.swa_ks[si]) |ks| {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.swa_ks[si].ptr), cp.swa_ks[si].len, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_vs[si].?, @ptrCast(cp.swa_vs[si].ptr), cp.swa_vs[si].len, s));
+            }
+        }
+        var gi: u32 = 0;
+        while (gi < iw.global_effective_count) : (gi += 1) {
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_k[gi], @ptrCast(cp.global_k[gi].ptr), cp.global_k[gi].len, s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_v[gi], @ptrCast(cp.global_v[gi].ptr), cp.global_v[gi].len, s));
+            if (self.global_ks[gi]) |ks| {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.global_ks[gi].ptr), cp.global_ks[gi].len, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_vs[gi].?, @ptrCast(cp.global_vs[gi].ptr), cp.global_vs[gi].len, s));
+            }
+        }
+        if (self.has_dspark) {
+            var dl: u32 = 0;
+            while (dl < iw.mtp_layer_count) : (dl += 1) {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_k[dl].?, @ptrCast(cp.ds_k[dl].ptr), cp.ds_k[dl].len, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_v[dl].?, @ptrCast(cp.ds_v[dl].ptr), cp.ds_v[dl].len, s));
+                if (self.ds_ks[dl]) |ks| {
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.ds_ks[dl].ptr), cp.ds_ks[dl].len, s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_vs[dl].?, @ptrCast(cp.ds_vs[dl].ptr), cp.ds_vs[dl].len, s));
+                }
+            }
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_ds_f_ring.?), @ptrCast(cp.ds_f_ring.ptr), cp.ds_f_ring.len, s));
+        }
+
+        self.cur_pos = @intCast(cp.len);
+        cuda.ink2_set_pos(self.d_pos, @intCast(cp.len), s);
+        return cp.len;
+    }
+
+    fn save_prefix_checkpoint(self: *Inkling2Engine, prompt: []const i32) void {
+        if (!self.prefix_cache_enabled or prompt.len < 64) return;
+        // Skip if an identical checkpoint already exists
+        for (&self.checkpoints) |*cp| {
+            if (cp.valid and cp.len == prompt.len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt)) {
+                self.prefix_seq += 1;
+                cp.last_used_seq = self.prefix_seq;
+                return;
+            }
+        }
+
+        // Swarm-friendly slot allocation:
+        // 1) In-place session upgrade: if this prompt strictly extends an existing checkpoint
+        //    (e.g. turn-end extending prompt-end, or Turn N+1 extending Turn N of the same agent),
+        //    upgrade that exact slot in-place so each swarm agent occupies only 1 slot (0 LRU thrash!).
+        const is_shielded = (prompt.len >= prefix_shield_tokens);
+        var slot: ?usize = null;
+        var best_ext_len: usize = 0;
+        for (&self.checkpoints, 0..) |*cp, i| {
+            if (!cp.valid or cp.len >= prompt.len) continue;
+            if (!is_shielded and cp.shielded) continue;
+            if (cp.len > best_ext_len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt[0..cp.len])) {
+                best_ext_len = cp.len;
+                slot = i;
+            }
+        }
+
+        // Count current shielded slots so at least (prefix_checkpoints_max - prefix_shield_max_slots)
+        // unshielded scratch slots always remain available for short multi-turn requests!
+        var shielded_count: usize = 0;
+        for (&self.checkpoints) |*cp| {
+            if (cp.valid and cp.shielded) shielded_count += 1;
+        }
+        // If we are promoting an unshielded slot to shielded when shielded slots are already full,
+        // fall back to evicting the LRU shielded slot instead of exceeding prefix_shield_max_slots.
+        if (slot) |si| {
+            if (is_shielded and !self.checkpoints[si].shielded and shielded_count >= prefix_shield_max_slots) {
+                slot = null;
+            }
+        }
+
+        // 2) Pick an empty slot (unless shielded cap is already reached)
+        if (slot == null and (!is_shielded or shielded_count < prefix_shield_max_slots)) {
+            for (&self.checkpoints, 0..) |*cp, i| {
+                if (!cp.valid) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+
+        // 3) LRU eviction within tier
+        if (slot == null) {
+            var oldest_seq: u64 = std.math.maxInt(u64);
+            for (&self.checkpoints, 0..) |*cp, i| {
+                if (!is_shielded and cp.shielded) continue;
+                if (is_shielded and shielded_count >= prefix_shield_max_slots and !cp.shielded) continue;
+                if (cp.last_used_seq < oldest_seq) {
+                    oldest_seq = cp.last_used_seq;
+                    slot = i;
+                }
+            }
+        }
+        const target_idx = slot orelse return;
+        var cp = &self.checkpoints[target_idx];
+        cp.deinit();
+
+        const len_u32: u32 = @intCast(prompt.len);
+        const s = self.stream;
+
+        // Compute exact host-RAM footprint of this checkpoint and enforce prefix_cache_max_bytes ceiling
+        // by evicting LRU checkpoints (preferring non-shielded first, then oldest shielded) before allocating.
+        const swa_d = kv_data_bytes(iw.swa_ring_cap, self.swa_kv_format);
+        const swa_s = kv_scale_bytes(iw.swa_ring_cap, self.swa_kv_format);
+        const g_d = kv_data_bytes(len_u32, self.kv_format);
+        const g_s = kv_scale_bytes(len_u32, self.kv_format);
+        var need_bytes: usize = prompt.len * @sizeOf(i32) + @as(usize, @intCast(self.conv_total_bytes));
+        need_bytes += iw.swa_effective_count * 2 * @as(usize, @intCast(swa_d + swa_s));
+        need_bytes += iw.global_effective_count * 2 * @as(usize, @intCast(g_d + g_s));
+        if (self.has_dspark) {
+            const ds_loc_d = kv_data_bytes(iw.dspark_local_ring_cap, .bf16);
+            var dl_est: u32 = 0;
+            while (dl_est < iw.mtp_layer_count) : (dl_est += 1) {
+                if (iw.is_dspark_local_layer(dl_est)) {
+                    need_bytes += 2 * @as(usize, @intCast(ds_loc_d));
+                } else {
+                    need_bytes += 2 * @as(usize, @intCast(g_d + g_s));
+                }
+            }
+            need_bytes += 16 * iw.hidden_dim * 4;
+        }
+        if (need_bytes > prefix_cache_max_bytes) return;
+        while (self.prefix_cache_host_bytes() + need_bytes > prefix_cache_max_bytes) {
+            var evict_idx: ?usize = null;
+            var evict_seq: u64 = std.math.maxInt(u64);
+            for (&self.checkpoints, 0..) |*ecp, ei| {
+                if (!ecp.valid or ei == target_idx) continue;
+                if (!is_shielded and ecp.shielded) continue;
+                if (ecp.last_used_seq < evict_seq) {
+                    evict_seq = ecp.last_used_seq;
+                    evict_idx = ei;
+                }
+            }
+            if (evict_idx == null and is_shielded) {
+                for (&self.checkpoints, 0..) |*ecp, ei| {
+                    if (!ecp.valid or ei == target_idx) continue;
+                    if (ecp.last_used_seq < evict_seq) {
+                        evict_seq = ecp.last_used_seq;
+                        evict_idx = ei;
+                    }
+                }
+            }
+            if (evict_idx) |ei| {
+                self.checkpoints[ei].deinit();
+            } else {
+                return;
+            }
+        }
+
+        cp.tokens = sys.alloc_zeroed(i32, prompt.len);
+        @memcpy(cp.tokens, prompt);
+        cp.conv_buf = sys.alloc_zeroed(u8, @intCast(self.conv_total_bytes));
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.conv_buf.ptr), self.conv_base, cp.conv_buf.len, s));
+
+        var si: u32 = 0;
+        while (si < iw.swa_effective_count) : (si += 1) {
+            cp.swa_k[si] = sys.alloc_zeroed(u8, @intCast(swa_d));
+            cp.swa_v[si] = sys.alloc_zeroed(u8, @intCast(swa_d));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_k[si].ptr), self.swa_k[si], @intCast(swa_d), s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_v[si].ptr), self.swa_v[si], @intCast(swa_d), s));
+            if (swa_s > 0) {
+                cp.swa_ks[si] = sys.alloc_zeroed(u8, @intCast(swa_s));
+                cp.swa_vs[si] = sys.alloc_zeroed(u8, @intCast(swa_s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_ks[si].ptr), self.swa_ks[si].?, @intCast(swa_s), s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_vs[si].ptr), self.swa_vs[si].?, @intCast(swa_s), s));
+            }
+        }
+
+        var gi: u32 = 0;
+        while (gi < iw.global_effective_count) : (gi += 1) {
+            cp.global_k[gi] = sys.alloc_zeroed(u8, @intCast(g_d));
+            cp.global_v[gi] = sys.alloc_zeroed(u8, @intCast(g_d));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_k[gi].ptr), self.global_k[gi], @intCast(g_d), s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_v[gi].ptr), self.global_v[gi], @intCast(g_d), s));
+            if (g_s > 0) {
+                cp.global_ks[gi] = sys.alloc_zeroed(u8, @intCast(g_s));
+                cp.global_vs[gi] = sys.alloc_zeroed(u8, @intCast(g_s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_ks[gi].ptr), self.global_ks[gi].?, @intCast(g_s), s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_vs[gi].ptr), self.global_vs[gi].?, @intCast(g_s), s));
+            }
+        }
+
+        if (self.has_dspark) {
+            const ds_loc_d = kv_data_bytes(iw.dspark_local_ring_cap, .bf16);
+            var dl: u32 = 0;
+            while (dl < iw.mtp_layer_count) : (dl += 1) {
+                if (iw.is_dspark_local_layer(dl)) {
+                    cp.ds_k[dl] = sys.alloc_zeroed(u8, @intCast(ds_loc_d));
+                    cp.ds_v[dl] = sys.alloc_zeroed(u8, @intCast(ds_loc_d));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(ds_loc_d), s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(ds_loc_d), s));
+                } else {
+                    cp.ds_k[dl] = sys.alloc_zeroed(u8, @intCast(g_d));
+                    cp.ds_v[dl] = sys.alloc_zeroed(u8, @intCast(g_d));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(g_d), s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(g_d), s));
+                    if (g_s > 0) {
+                        cp.ds_ks[dl] = sys.alloc_zeroed(u8, @intCast(g_s));
+                        cp.ds_vs[dl] = sys.alloc_zeroed(u8, @intCast(g_s));
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_ks[dl].ptr), self.ds_ks[dl].?, @intCast(g_s), s));
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_vs[dl].ptr), self.ds_vs[dl].?, @intCast(g_s), s));
+                    }
+                }
+            }
+            cp.ds_f_ring = sys.alloc_zeroed(u8, 16 * iw.hidden_dim * 4);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_f_ring.ptr), @ptrCast(self.d_ds_f_ring.?), cp.ds_f_ring.len, s));
+        }
+        sys.check_cuda(cuda.le5090_cuda_stream_sync(s));
+
+        self.prefix_seq += 1;
+        cp.len = prompt.len;
+        cp.host_bytes = need_bytes;
+        cp.last_used_seq = self.prefix_seq;
+        cp.shielded = is_shielded;
+        cp.valid = true;
     }
 
     fn run_layer(
@@ -388,7 +929,6 @@ pub const Inkling2Engine = struct {
                 xv_h = self.d_v_in_h;
             }
         } else {
-            // Global layer: 3 separate queries -> (q, k, v)
             cuda.ink2_attn_res(self.d_block_states, @intCast(nb_blocks.*), @intCast(prefill_chunk_max), self.d_x, lw.attn_query.?, 3, self.d_att_in, B, s);
             const aq = self.d_att_in + 0 * B_u * H_u;
             const ak = self.d_att_in + 1 * B_u * H_u;
@@ -416,23 +956,23 @@ pub const Inkling2Engine = struct {
             xv_h = self.d_v_in_h;
         }
 
-        // 3. Attention Linear Projections (fused 1-launch for B=1; cuBLAS GEMMs for prefill)
-        if (batch_size == 1) {
-            cuda.ink2_fused_attn_projs_b1(
-                lw.wq.?, lw.wk.?, lw.wv.?, lw.wr.?, lw.gate_attn.?, lw.attn_sink.?,
+        // 3. Attention Linear Projections (fused 1-launch for B=1..8; cuBLAS TC GEMMs for B > 8)
+        if (batch_size <= 8) {
+            cuda.ink2_fused_attn_projs(
+                &lw.wq, &lw.wk, &lw.wv, &lw.wr, &lw.gate_attn, lw.attn_sink.?,
                 lw.k_sconv_dyn, lw.v_sconv_dyn,
                 xq_h, xk_h, xv_h,
                 self.d_q, self.d_k, self.d_v, self.d_r, self.d_gate, self.d_sink,
                 if (lw.is_global) self.d_k_dyn else null,
                 if (lw.is_global) self.d_v_dyn else null,
-                s,
+                B, s,
             );
         } else {
-            cuda.ink2_bf16_linear_h(lw.wq.?, xq_h, self.d_q, self.d_bf16_scratch, @intCast(iw.q_dim), @intCast(iw.hidden_dim), B, s);
-            cuda.ink2_bf16_linear_h(lw.wk.?, xk_h, self.d_k, self.d_bf16_scratch, @intCast(iw.kv_dim), @intCast(iw.hidden_dim), B, s);
-            cuda.ink2_bf16_linear_h(lw.wv.?, xv_h, self.d_v, self.d_bf16_scratch, @intCast(iw.kv_dim), @intCast(iw.hidden_dim), B, s);
-            cuda.ink2_bf16_linear_h(lw.wr.?, xq_h, self.d_r, self.d_bf16_scratch, @intCast(iw.rel_dim), @intCast(iw.hidden_dim), B, s);
-            cuda.ink2_bf16_linear_h(lw.gate_attn.?, xq_h, self.d_gate, self.d_bf16_scratch, @intCast(iw.q_dim), @intCast(iw.hidden_dim), B, s);
+            cuda.ink2_linear_h(&lw.wq, xq_h, self.d_q, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
+            cuda.ink2_linear_h(&lw.wk, xk_h, self.d_k, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
+            cuda.ink2_linear_h(&lw.wv, xv_h, self.d_v, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
+            cuda.ink2_linear_h(&lw.wr, xq_h, self.d_r, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
+            cuda.ink2_linear_h(&lw.gate_attn, xq_h, self.d_gate, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
             cuda.ink2_bf16_linear_h(lw.attn_sink.?, xq_h, self.d_sink, self.d_bf16_scratch, @intCast(iw.num_heads), @intCast(iw.hidden_dim), B, s);
             if (lw.is_global) {
                 cuda.ink2_bf16_linear_h(lw.k_sconv_dyn.?, xk_h, self.d_k_dyn, self.d_bf16_scratch, 32, @intCast(iw.hidden_dim), B, s);
@@ -440,7 +980,7 @@ pub const Inkling2Engine = struct {
             }
         }
 
-        // 4. K & V SConv (Static on local, Dynamic on global)
+        // 4. K & V SConv
         const hstride: usize = @intCast(self.conv_total_bytes / 4);
         if (lw.is_global) {
             cuda.ink2_dynamic_sconv(self.d_k, lw.k_sconv_w.?, self.d_k_dyn, self.k_conv_states[eff_l], self.conv_hist_for(self.k_conv_states[eff_l], record_conv_hist), hstride, B, s);
@@ -452,6 +992,7 @@ pub const Inkling2Engine = struct {
 
         // 5. Prep Q/R/K/V + Store KV Cache + Attention + Gated Output
         const kv_idx = self.eff_kv_idx[eff_l];
+        const layer_kv_fmt = if (lw.is_global) self.kv_format else self.swa_kv_format;
         const kc = if (lw.is_global) self.global_k[kv_idx] else self.swa_k[kv_idx];
         const vc = if (lw.is_global) self.global_v[kv_idx] else self.swa_v[kv_idx];
         const ks = if (lw.is_global) self.global_ks[kv_idx] else self.swa_ks[kv_idx];
@@ -464,18 +1005,17 @@ pub const Inkling2Engine = struct {
             self.d_r, lw.rel_clip_scale.?, lw.rel_proj.?, self.d_rel_bias,
             self.d_k, self.d_v,
             kc, vc, ks, vs,
-            @intFromEnum(self.kv_format), kv_cap, is_g, B, self.d_pos, s,
+            @intFromEnum(layer_kv_fmt), kv_cap, is_g, B, self.d_pos, s,
         );
         cuda.ink2_attn_forward(
             self.d_q, self.d_gate, self.d_rel_bias, self.d_sink,
             kc, vc, ks, vs,
-            @intFromEnum(self.kv_format), is_g, self.d_split_buf, self.d_attn_o_h,
+            @intFromEnum(layer_kv_fmt), is_g, self.d_split_buf, self.d_attn_o_h,
             B, self.d_pos, s,
         );
 
-        // 6. Output Projection + Post-Attention SConv + Optional Ablation + Block-Boundary / Residual
-        cuda.ink2_bf16_linear_h(lw.wo.?, self.d_attn_o_h, self.d_y, self.d_bf16_scratch, @intCast(iw.hidden_dim), @intCast(iw.q_dim), B, s);
-        cuda.ink2_static_sconv(self.d_y, lw.attn_sconv_w.?, self.attn_conv_states[eff_l], self.conv_hist_for(self.attn_conv_states[eff_l], record_conv_hist), hstride, @intCast(iw.hidden_dim), B, s);
+        // 6. Output Projection + Fused Post-Attention SConv + Optional Ablation + Block-Boundary / Residual
+        cuda.ink2_linear_h(&lw.wo, self.d_attn_o_h, self.d_y, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
 
         const abl = &w.ablation;
         const use_a_abl = abl.active and abl.attn_weight[eff_l] != 0.0;
@@ -486,14 +1026,16 @@ pub const Inkling2Engine = struct {
         else
             null;
 
-        cuda.ink2_ablate_and_res(
-            self.d_x, self.d_y, self.d_x, blk_dst,
+        cuda.ink2_static_sconv_ablate_res(
+            self.d_x, self.d_y, blk_dst,
+            lw.attn_sconv_w.?, self.attn_conv_states[eff_l],
+            self.conv_hist_for(self.attn_conv_states[eff_l], record_conv_hist), hstride,
             a_dir, a_det, abl.attn_weight[eff_l], abl.attn_offset[eff_l], abl.attn_threshold[eff_l],
             if (lw.is_boundary) 1 else 0, B, s,
         );
         if (lw.is_boundary) nb_blocks.* += 1;
 
-        // 7. MLP Input (Fused AttnRes+RMSNorm on pass 0; AttnRes+MessageGate+RMSNorm on pass 1..2)
+        // 7. MLP Input
         if (pass_idx == 0) {
             cuda.ink2_attn_res_norm_f16(self.d_block_states, @intCast(nb_blocks.*), @intCast(prefill_chunk_max), self.d_x, lw.mlp_query.?, lw.mlp_norm.?, self.d_mlp_in_h, B, s);
         } else {
@@ -502,7 +1044,7 @@ pub const Inkling2Engine = struct {
             cuda.ink2_message_gate_norm_f16(self.d_mlp_in, msg_mlp, lw.ctrl_mlp.down.?, lw.ctrl_mlp.forget.?, lw.ctrl_mlp.gain.?, lw.mlp_norm.?, self.d_bf16_scratch, self.d_mg_z, self.d_y, self.d_mlp_in_h, B, s);
         }
 
-        // 8. 128-Expert Top-8 MoE (Router + NVFP4/MXFP8 Gate+Up+SoftcappedSwiGLU + Down)
+        // 8. 128-Expert Top-8 MoE (100% Official NVFP4 L0..19 & MXFP8 L20..23)
         cuda.ink2_moe_router(self.d_mlp_in_h, lw.router_w.?, lw.router_bias.?, self.d_router_logits, self.d_topk_ids, self.d_topk_weights, B, s);
         if (!lw.is_mxfp8) {
             cuda.ink2_moe_nvfp4(
@@ -522,27 +1064,28 @@ pub const Inkling2Engine = struct {
             );
         }
 
-        // 9. Post-MLP SConv + Optional Ablation + Residual Add
-        cuda.ink2_static_sconv(self.d_y, lw.mlp_sconv_w.?, self.mlp_conv_states[eff_l], self.conv_hist_for(self.mlp_conv_states[eff_l], record_conv_hist), hstride, @intCast(iw.hidden_dim), B, s);
-
+        // 9. Fused Post-MLP SConv + Optional Ablation + Residual Add
         const use_m_abl = abl.active and abl.mlp_weight[eff_l] != 0.0;
         const m_dir: ?[*]const f32 = if (use_m_abl) abl.mlp_dirs.? + @as(usize, eff_l) * H_u else null;
         const m_det: ?[*]const f32 = if (use_m_abl and abl.has_detectors) abl.mlp_det.? + @as(usize, eff_l) * H_u else null;
-        cuda.ink2_ablate_and_res(
-            self.d_x, self.d_y, self.d_x, null,
+        cuda.ink2_static_sconv_ablate_res(
+            self.d_x, self.d_y, null,
+            lw.mlp_sconv_w.?, self.mlp_conv_states[eff_l],
+            self.conv_hist_for(self.mlp_conv_states[eff_l], record_conv_hist), hstride,
             m_dir, m_det, abl.mlp_weight[eff_l], abl.mlp_offset[eff_l], abl.mlp_threshold[eff_l],
             0, B, s,
         );
     }
 
-    fn run_all_layers(self: *Inkling2Engine, batch_size: u32, record_conv_hist: bool) void {
-        self.run_all_layers_mm(batch_size, record_conv_hist, 0, &.{}, &.{});
+    fn run_all_layers(self: *Inkling2Engine, batch_size: u32, record_conv_hist: bool, commit_dspark: bool) void {
+        self.run_all_layers_mm(batch_size, record_conv_hist, commit_dspark, 0, &.{}, &.{});
     }
 
     fn run_all_layers_mm(
         self: *Inkling2Engine,
         batch_size: u32,
         record_conv_hist: bool,
+        commit_dspark: bool,
         chunk_off: usize,
         vis_embeds: []const f32,
         vis_spans: []const iv.Ink2VisSpan,
@@ -551,11 +1094,10 @@ pub const Inkling2Engine = struct {
         const B: i32 = @intCast(batch_size);
         const state_bytes: usize = @as(usize, batch_size) * iw.hidden_dim * 4;
         const s = self.stream;
+        const do_ds = commit_dspark and self.has_dspark;
 
-        // Embed + EmbedNorm -> d_x
         cuda.ink2_embed_norm(w.embed.?, w.embed_norm.?, self.d_tokens, self.d_x, B, s);
 
-        // Scatter precomputed Inkling-2 visual embeddings directly into d_x (post-embed_norm, matching HF Inkling2Model)
         if (vis_spans.len > 0) {
             const chunk_end = chunk_off + @as(usize, batch_size);
             for (vis_spans) |sp| {
@@ -581,10 +1123,10 @@ pub const Inkling2Engine = struct {
         // Pre-loop: physical L0..5 (eff 0..5)
         var l: u32 = 0;
         while (l < iw.loop_start) : (l += 1) {
+            if (do_ds and eff == 5) cuda.ink2_copy_taps(self.d_x, self.d_ds_taps.?, 0, B, s);
             self.run_layer(l, eff, 0, &nb, batch_size, record_conv_hist);
             eff += 1;
         }
-        // Save pre-loop h (slot 0 of d_block_states already holds h_embed, nb == 1!)
         sys.check(nb == 1);
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.d_pre_loop_h), @ptrCast(self.d_x), state_bytes, s));
 
@@ -607,6 +1149,8 @@ pub const Inkling2Engine = struct {
 
             l = iw.loop_start;
             while (l < iw.loop_end) : (l += 1) {
+                if (do_ds and eff == 23) cuda.ink2_copy_taps(self.d_x, self.d_ds_taps.?, 1, B, s);
+                if (do_ds and eff == 41) cuda.ink2_copy_taps(self.d_x, self.d_ds_taps.?, 2, B, s);
                 self.run_layer(l, eff, pass, &nb, batch_size, record_conv_hist);
                 eff += 1;
             }
@@ -622,14 +1166,38 @@ pub const Inkling2Engine = struct {
         sys.check(eff == iw.effective_layers);
         sys.check(nb == 4);
 
-        // Final AttnRes + Final Norm (fused!) -> FP16 in d_mlp_in_h
-        cuda.ink2_attn_res_norm_f16(self.d_block_states, @intCast(nb), @intCast(prefill_chunk_max), self.d_x, w.final_output_query.?, w.final_norm.?, self.d_mlp_in_h, B, s);
+        // Final AttnRes + Final Norm (writes FP32 tap slot 3 + FP16 unembed input in 1 launch!)
+        if (do_ds) {
+            cuda.ink2_attn_res_norm_f32_f16(
+                self.d_block_states, @intCast(nb), @intCast(prefill_chunk_max),
+                self.d_x, w.final_output_query.?, w.final_norm.?,
+                self.d_y, self.d_mlp_in_h, B, s,
+            );
+            cuda.ink2_copy_taps(self.d_y, self.d_ds_taps.?, 3, B, s);
+            cuda.ink2_dspark_commit(
+                &w.dspark,
+                self.d_ds_taps.?,
+                &self.ds_k, &self.ds_v, &self.ds_ks, &self.ds_vs,
+                &self.ds_cap,
+                @intFromEnum(self.kv_format),
+                self.d_ds_f_ring.?,
+                self.d_ds_mix_h.?,
+                self.d_ds_kv_tmp.?,
+                B, self.d_pos, s,
+            );
+        } else {
+            cuda.ink2_attn_res_norm_f16(
+                self.d_block_states, @intCast(nb), @intCast(prefill_chunk_max),
+                self.d_x, w.final_output_query.?, w.final_norm.?,
+                self.d_mlp_in_h, B, s,
+            );
+        }
     }
 
     fn launch_decode_body(self: *Inkling2Engine, stochastic: bool) void {
-        self.run_all_layers(1, false);
+        self.run_all_layers(1, false, self.has_dspark);
         cuda.ink2_lm_head_sample(
-            self.weights.unembed.?,
+            &self.weights.unembed,
             self.d_mlp_in_h,
             self.d_out_tokens,
             if (stochastic) self.d_logits else null,
@@ -643,21 +1211,88 @@ pub const Inkling2Engine = struct {
         cuda.qwen38_add_pos(self.d_pos, 1, self.stream);
     }
 
-    fn launch_verify_body(self: *Inkling2Engine, batch_size: u32) void {
-        self.run_all_layers(batch_size, true);
-        cuda.ink2_lm_head_sample(
-            self.weights.unembed.?,
-            self.d_mlp_in_h,
-            self.d_out_tokens,
-            null,
-            self.d_lm_val,
-            self.d_lm_idx,
-            null,
+    fn launch_dspark_draft_body(self: *Inkling2Engine, num_drafts: u32, stochastic: bool) void {
+        cuda.ink2_dspark_draft(
+            self.weights.embed.?,
+            self.weights.embed_norm.?,
+            &self.weights.dspark,
+            self.d_anchor,
             self.d_pos,
-            @intCast(batch_size),
+            @intCast(num_drafts),
+            &self.ds_k, &self.ds_v, &self.ds_ks, &self.ds_vs,
+            &self.ds_cap,
+            @intFromEnum(self.kv_format),
+            self.d_split_buf,
+            self.d_ds_f_ring.?,
+            self.d_ds_ws.?,
+            self.d_drafts,
+            self.d_ds_conf,
+            if (stochastic) self.d_sample_cfg else null,
+            if (stochastic) self.d_ds_draft_probs else null,
+            if (stochastic) self.d_ds_draft_q_sel else null,
+            if (stochastic) self.d_draft_is_delta else null,
             self.stream,
         );
-        cuda.qwen38_add_pos(self.d_pos, @intCast(batch_size), self.stream);
+    }
+
+    fn launch_verify_body(self: *Inkling2Engine, batch_size: u32, stochastic: bool) void {
+        const k: i32 = @intCast(batch_size - 1);
+        cuda.ink2_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, k, self.stream);
+        self.run_all_layers(batch_size, true, self.has_dspark);
+        if (!stochastic) {
+            cuda.ink2_lm_head_sample(
+                &self.weights.unembed,
+                self.d_mlp_in_h,
+                self.d_out_tokens,
+                null,
+                self.d_lm_val,
+                self.d_lm_idx,
+                null,
+                self.d_pos,
+                @intCast(batch_size),
+                self.stream,
+            );
+            cuda.ink2_spec_verify_greedy(
+                self.d_out_tokens,
+                self.d_drafts,
+                @intCast(batch_size),
+                self.d_accepted,
+                self.d_num_acc,
+                self.d_pos,
+                self.d_anchor,
+                self.stream,
+            );
+        } else {
+            cuda.ink2_lm_head_verify_stoch(
+                &self.weights.unembed,
+                self.d_mlp_in_h,
+                self.d_logits,
+                self.d_lm_val,
+                self.d_lm_idx,
+                self.d_drafts,
+                if (self.has_dspark) self.d_ds_draft_probs else null,
+                if (self.has_dspark) self.d_ds_draft_q_sel else null,
+                self.weights.dspark.inv_draft_vocab_ids,
+                self.d_draft_is_delta,
+                if (self.has_dspark) self.weights.dspark.draft_vocab_size else @intCast(iw.unpadded_vocab_size),
+                @intCast(batch_size),
+                self.d_sample_cfg,
+                self.d_pos,
+                self.d_accepted,
+                self.d_num_acc,
+                self.d_anchor,
+                self.stream,
+            );
+        }
+        // Conditional GPU-side SConv rollback inside the CUDA graph (zero host branch / post-sync copy!)
+        cuda.ink2_rollback_conv_if_needed(
+            self.conv_base,
+            @ptrCast(self.conv_hist_base),
+            self.d_num_acc,
+            @intCast(batch_size),
+            @intCast(self.conv_total_bytes),
+            self.stream,
+        );
     }
 
     fn ensure_decode_graph(self: *Inkling2Engine, stochastic: bool) void {
@@ -669,70 +1304,35 @@ pub const Inkling2Engine = struct {
         sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
     }
 
-    fn ensure_verify_graph(self: *Inkling2Engine, batch_size: u32) void {
-        if (!self.use_graphs or batch_size < 2 or batch_size > spec_max_batch) return;
-        if (self.verify_graphs_greedy[batch_size] != null) return;
+    fn ensure_dspark_step_graph(self: *Inkling2Engine, num_drafts: u32, stochastic: bool) void {
+        if (!self.use_graphs or !self.has_dspark or num_drafts < 1 or num_drafts >= spec_max_batch) return;
+        const slot = if (stochastic) &self.dspark_step_graphs_stoch[num_drafts] else &self.dspark_step_graphs_greedy[num_drafts];
+        if (slot.* != null) return;
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
         sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
-        self.launch_verify_body(batch_size);
-        sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, &self.verify_graphs_greedy[batch_size]));
+        self.launch_dspark_draft_body(num_drafts, stochastic);
+        self.launch_verify_body(num_drafts + 1, stochastic);
+        sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
     }
 
-    fn lookup_ngram_draft(self: *const Inkling2Engine, hist_len: usize, cur_tok: i32, max_k: usize, out_draft: []i32) usize {
-        if (hist_len < 4 or max_k == 0) return 0;
-        const h = self.h_history;
-        const win_start: usize = if (hist_len > 16384) hist_len - 16384 else 0;
-        const lens = [_]usize{ 5, 4 };
-        for (lens) |n| {
-            if (hist_len < n) continue;
-            var pos: usize = hist_len - n;
-            while (pos > win_start) {
-                pos -= 1;
-                if (h[pos + n - 1] != cur_tok) continue;
-                var ok = true;
-                var j: usize = 0;
-                while (j + 1 < n) : (j += 1) {
-                    if (h[pos + j] != h[hist_len - n + j]) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    const start_copy = pos + n;
-                    const avail = @min(max_k, hist_len - start_copy);
-                    if (avail > 0) {
-                        @memcpy(out_draft[0..avail], h[start_copy .. start_copy + avail]);
-                        return avail;
-                    }
-                }
-            }
-        }
-        return 0;
-    }
-
-    fn verify_batch_greedy(self: *Inkling2Engine, in_toks: []const i32, out_toks: []i32) void {
-        const b: u32 = @intCast(in_toks.len);
-        @memcpy(self.h_tok_in[0..b], in_toks);
-        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), b * 4, self.stream));
-        if (self.use_graphs) {
-            self.ensure_verify_graph(b);
-            sys.check_cuda(cuda.le5090_cuda_graph_launch(self.verify_graphs_greedy[b].?, self.stream));
-        } else {
-            self.launch_verify_body(b);
-        }
-        self.cur_pos += b;
-        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), b * 4, self.stream));
+    fn ensure_dspark_draft_graph(self: *Inkling2Engine, num_drafts: u32, stochastic: bool) void {
+        if (!self.use_graphs or !self.has_dspark or num_drafts < 1 or num_drafts >= spec_max_batch) return;
+        const slot = if (stochastic) &self.dspark_draft_graphs_stoch[num_drafts] else &self.dspark_draft_graphs_greedy[num_drafts];
+        if (slot.* != null) return;
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
-        @memcpy(out_toks[0..b], self.h_tok_out[0..b]);
+        sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+        self.launch_dspark_draft_body(num_drafts, stochastic);
+        sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
     }
 
-    fn rollback_spec(self: *Inkling2Engine, accepted: usize, k: usize) void {
-        if (accepted >= k) return;
-        const reject_n: u32 = @intCast(k - accepted);
-        self.cur_pos -= reject_n;
-        cuda.ink2_set_pos(self.d_pos, @intCast(self.cur_pos), self.stream);
-        const src_hist = self.conv_hist_base + accepted * @as(usize, @intCast(self.conv_total_bytes));
-        sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(self.conv_base, @ptrCast(src_hist), @intCast(self.conv_total_bytes), self.stream));
+    fn ensure_verify_graph(self: *Inkling2Engine, batch_size: u32, stochastic: bool) void {
+        if (!self.use_graphs or batch_size < 2 or batch_size > spec_max_batch) return;
+        const slot = if (stochastic) &self.verify_graphs_stoch[batch_size] else &self.verify_graphs_greedy[batch_size];
+        if (slot.* != null) return;
+        sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+        sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+        self.launch_verify_body(batch_size, stochastic);
+        sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
     }
 
     fn upload_sample_cfg(self: *Inkling2Engine) bool {
@@ -760,19 +1360,25 @@ pub const Inkling2Engine = struct {
         vis_spans: []const iv.Ink2VisSpan,
     ) i32 {
         sys.check(prompt.len > 0 and prompt.len < self.max_seq);
-        self.reset();
         const stoch = self.upload_sample_cfg();
 
         var off: usize = 0;
+        if (vis_spans.len == 0) {
+            off = self.try_restore_prefix(prompt);
+        }
+        if (off == 0) {
+            self.reset();
+        }
+        self.prefix_cached_tokens_last = off;
+
         while (off < prompt.len) {
             const chunk: usize = @min(prompt.len - off, @as(usize, prefill_chunk_max));
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(prompt[off..].ptr), chunk * 4, self.stream));
-            self.run_all_layers_mm(@intCast(chunk), false, off, vis_embeds, vis_spans);
+            self.run_all_layers_mm(@intCast(chunk), false, self.has_dspark, off, vis_embeds, vis_spans);
             if (off + chunk == prompt.len) {
-                // Sample from last token of final chunk
                 const last_h = @as([*]u8, @ptrCast(self.d_mlp_in_h)) + (chunk - 1) * iw.hidden_dim * 2;
                 cuda.ink2_lm_head_sample(
-                    self.weights.unembed.?,
+                    &self.weights.unembed,
                     @ptrCast(last_h),
                     self.d_out_tokens,
                     if (stoch) self.d_logits else null,
@@ -789,8 +1395,14 @@ pub const Inkling2Engine = struct {
             self.cur_pos += @intCast(chunk);
         }
 
+        // Seed d_anchor on GPU with first sampled token
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.d_anchor), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+
+        if (vis_spans.len == 0) {
+            self.save_prefix_checkpoint(prompt);
+        }
         return self.h_tok_out[0];
     }
 
@@ -805,6 +1417,7 @@ pub const Inkling2Engine = struct {
             self.launch_decode_body(stoch);
         }
         self.cur_pos += 1;
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.d_anchor), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
         return self.h_tok_out[0];
@@ -843,81 +1456,171 @@ pub const Inkling2Engine = struct {
         var tok = self.prefill_mm_and_sample(prompt, vis_embeds, vis_spans);
         const t1 = sys.monotonic_ns();
         res.prefill_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+        res.cached_tokens = self.prefix_cached_tokens_last;
 
         if (out_buf.len > 0) out_buf[0] = tok;
         res.tokens_generated = 1;
+
         var hist_len: usize = @min(prompt.len, self.h_history.len);
         @memcpy(self.h_history[0..hist_len], prompt[0..hist_len]);
         if (hist_len < self.h_history.len) {
             self.h_history[hist_len] = tok;
             hist_len += 1;
         }
+        self.lookup_idx.reset();
+        self.lookup_idx.index_upto(self.h_history, hist_len);
+
         if (cb) |f| {
             if (!f(cb_ctx.?, tok)) return res;
         }
         if (tok == eos1 or tok == eos2) return res;
 
-        var draft: [spec_max_batch]i32 = undefined;
-        var v_in: [spec_max_batch]i32 = undefined;
-        var v_out: [spec_max_batch]i32 = undefined;
-
+        var draft_host: [spec_max_batch]i32 = undefined;
+        var ema_acc: f32 = 3.0;
         const td0 = sys.monotonic_ns();
+
         while (res.tokens_generated < max_new_tokens and self.cur_pos + 1 < self.max_seq) {
             const rem_gen: usize = max_new_tokens - res.tokens_generated;
             const rem_ctx: usize = self.max_seq - 1 - self.cur_pos;
-            const max_k: usize = @min(@as(usize, @min(self.mtp_k, spec_max_batch - 1)), @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
+            const max_k_allowed: usize = @min(spec_max_batch - 1, @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
 
-            const k: usize = if (self.use_mtp and !stoch and max_k >= 1)
-                self.lookup_ngram_draft(hist_len, tok, max_k, &draft)
-            else
-                0;
+            if (self.use_mtp and max_k_allowed >= 1) {
+                // 1. O(1) SuffixDecoding longest-match check first (min_match_len = 8 with DSpark, 5 otherwise)
+                const min_match: usize = if (self.has_dspark) 8 else 5;
+                const pl_k = self.lookup_idx.lookup(self.h_history, hist_len, min_match, max_k_allowed, &draft_host);
 
-            if (k >= 1) {
-                v_in[0] = tok;
-                @memcpy(v_in[1 .. 1 + k], draft[0..k]);
-                self.verify_batch_greedy(v_in[0 .. 1 + k], v_out[0 .. 1 + k]);
-
-                var accepted: usize = 0;
-                while (accepted < k and v_out[accepted] == draft[accepted]) : (accepted += 1) {}
-                self.rollback_spec(accepted, k);
-                res.spec_steps += 1;
-                res.spec_drafted += k;
-                res.spec_accepted += accepted;
-
-                var stop = false;
-                var j: usize = 0;
-                while (j <= accepted and res.tokens_generated < max_new_tokens) : (j += 1) {
-                    const nt = v_out[j];
-                    if (res.tokens_generated < out_buf.len) out_buf[res.tokens_generated] = nt;
-                    res.tokens_generated += 1;
-                    if (hist_len < self.h_history.len) {
-                        self.h_history[hist_len] = nt;
-                        hist_len += 1;
+                var k: u32 = 0;
+                var used_pl: bool = false;
+                if (pl_k >= 1) {
+                    k = @intCast(pl_k);
+                    used_pl = true;
+                    @memcpy(self.h_tok_in[0..pl_k], draft_host[0..pl_k]);
+                    self.h_tok_in[8] = 1; // d_draft_is_delta = 1
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_drafts), @ptrCast(self.h_tok_in), pl_k * 4, self.stream));
+                    if (stoch) {
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_draft_is_delta), @ptrCast(self.h_tok_in + 8), 4, self.stream));
                     }
-                    tok = nt;
-                    if (cb) |f| {
-                        if (!f(cb_ctx.?, nt)) { stop = true; break; }
+                    const batch_b: u32 = k + 1;
+                    if (self.use_graphs) {
+                        self.ensure_verify_graph(batch_b, stoch);
+                        const vg = if (stoch) self.verify_graphs_stoch[batch_b].? else self.verify_graphs_greedy[batch_b].?;
+                        sys.check_cuda(cuda.le5090_cuda_graph_launch(vg, self.stream));
+                    } else {
+                        self.launch_verify_body(batch_b, stoch);
                     }
-                    if (nt == eos1 or nt == eos2) { stop = true; break; }
+                } else if (self.has_dspark) {
+                    const max_ds_k: u32 = @intCast(@min(@as(usize, self.mtp_k), max_k_allowed));
+                    if (max_ds_k >= 1) {
+                        if (self.spec_threshold > 0.0 and max_ds_k > 1 and self.d_ds_conf != null) {
+                            // Confidence-Cutoff Dynamic Drafting (Eagle-2 / DSpark marginal-gain rule):
+                            // 1) Draft up to max_ds_k (e.g. k=7) in 1 graphed DSpark pass
+                            if (self.use_graphs) {
+                                self.ensure_dspark_draft_graph(max_ds_k, stoch);
+                                const dg = if (stoch) self.dspark_draft_graphs_stoch[max_ds_k].? else self.dspark_draft_graphs_greedy[max_ds_k].?;
+                                sys.check_cuda(cuda.le5090_cuda_graph_launch(dg, self.stream));
+                            } else {
+                                self.launch_dspark_draft_body(max_ds_k, stoch);
+                            }
+                            // 2) Read 28B draft top-1 confidences and cut off when cumulative reach prob < spec_threshold
+                            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_ds_conf), @ptrCast(self.d_ds_conf.?), @as(usize, max_ds_k) * 4, self.stream));
+                            sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+                            var eff_k: u32 = 1;
+                            var cum_p: f32 = self.h_ds_conf[0];
+                            while (eff_k < max_ds_k) : (eff_k += 1) {
+                                cum_p *= self.h_ds_conf[eff_k];
+                                if (cum_p < self.spec_threshold) break;
+                            }
+                            k = eff_k;
+                            // 3) Verify ONLY the high-confidence prefix [anchor, draft[0..eff_k]] -> minimizes MoE active experts!
+                            const batch_b: u32 = k + 1;
+                            if (self.use_graphs) {
+                                self.ensure_verify_graph(batch_b, stoch);
+                                const vg = if (stoch) self.verify_graphs_stoch[batch_b].? else self.verify_graphs_greedy[batch_b].?;
+                                sys.check_cuda(cuda.le5090_cuda_graph_launch(vg, self.stream));
+                            } else {
+                                self.launch_verify_body(batch_b, stoch);
+                            }
+                        } else {
+                            // Fallback fixed/adaptive fused 1-Graph DSpark Draft + Target Verify
+                            const target_k: u32 = if (ema_acc >= 4.2) 7 else if (ema_acc >= 2.2) 4 else 2;
+                            k = @intCast(@min(@as(usize, @min(target_k, self.mtp_k)), max_k_allowed));
+                            if (self.use_graphs) {
+                                self.ensure_dspark_step_graph(k, stoch);
+                                const sg = if (stoch) self.dspark_step_graphs_stoch[k].? else self.dspark_step_graphs_greedy[k].?;
+                                sys.check_cuda(cuda.le5090_cuda_graph_launch(sg, self.stream));
+                            } else {
+                                self.launch_dspark_draft_body(k, stoch);
+                                self.launch_verify_body(k + 1, stoch);
+                            }
+                        }
+                    }
                 }
-                if (stop) break;
-            } else {
-                tok = self.step_decode(tok, stoch);
-                res.spec_steps += 1;
-                if (res.tokens_generated < out_buf.len) out_buf[res.tokens_generated] = tok;
-                res.tokens_generated += 1;
-                if (hist_len < self.h_history.len) {
-                    self.h_history[hist_len] = tok;
-                    hist_len += 1;
+
+                if (k >= 1) {
+                    const batch_b: u32 = k + 1;
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_accepted), batch_b * 4, self.stream));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out + 8), @ptrCast(self.d_num_acc), 4, self.stream));
+                    sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+
+                    const n_acc: u32 = @intCast(@max(1, @min(self.h_tok_out[8], @as(i32, @intCast(batch_b)))));
+                    self.cur_pos += n_acc;
+
+                    const accepted_drafts: usize = n_acc - 1;
+                    res.spec_steps += 1;
+                    res.spec_drafted += k;
+                    res.spec_accepted += accepted_drafts;
+                    if (!used_pl) {
+                        ema_acc = 0.8 * ema_acc + 0.2 * @as(f32, @floatFromInt(n_acc));
+                    }
+
+                    var stop = false;
+                    var j: u32 = 0;
+                    while (j < n_acc and res.tokens_generated < max_new_tokens) : (j += 1) {
+                        const nt = self.h_tok_out[j];
+                        if (res.tokens_generated < out_buf.len) out_buf[res.tokens_generated] = nt;
+                        res.tokens_generated += 1;
+                        if (hist_len < self.h_history.len) {
+                            self.h_history[hist_len] = nt;
+                            hist_len += 1;
+                        }
+                        tok = nt;
+                        if (cb) |f| {
+                            if (!f(cb_ctx.?, nt)) {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        if (nt == eos1 or nt == eos2) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    self.lookup_idx.index_upto(self.h_history, hist_len);
+                    if (stop) break;
+                    continue;
                 }
-                if (cb) |f| {
-                    if (!f(cb_ctx.?, tok)) break;
-                }
-                if (tok == eos1 or tok == eos2) break;
             }
+
+            // Standard B=1 graphed decode fallback
+            tok = self.step_decode(tok, stoch);
+            res.spec_steps += 1;
+            if (res.tokens_generated < out_buf.len) out_buf[res.tokens_generated] = tok;
+            res.tokens_generated += 1;
+            if (hist_len < self.h_history.len) {
+                self.h_history[hist_len] = tok;
+                hist_len += 1;
+                self.lookup_idx.index_upto(self.h_history, hist_len);
+            }
+            if (cb) |f| {
+                if (!f(cb_ctx.?, tok)) break;
+            }
+            if (tok == eos1 or tok == eos2) break;
         }
         const td1 = sys.monotonic_ns();
         res.decode_ms = @as(f64, @floatFromInt(td1 - td0)) / 1e6;
+        // Note: prompt-end checkpoint saved in prefill_mm_and_sample() is intentionally NOT overwritten
+        // by turn-end generated tokens, because OpenAI clients omit reasoning_content (<|content_thinking|>)
+        // on subsequent turns; keeping prompt-end guarantees multi-turn prefix cache hits and 1 slot/agent!
         return res;
     }
 
@@ -936,9 +1639,9 @@ pub const Inkling2Engine = struct {
         while (pos < prompt.len) : (pos += 1) {
             self.h_tok_in[0] = prompt[pos];
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
-            self.run_all_layers(1, false);
+            self.run_all_layers(1, false, false);
             cuda.ink2_lm_head_sample(
-                self.weights.unembed.?,
+                &self.weights.unembed,
                 self.d_mlp_in_h,
                 self.d_out_tokens,
                 self.d_logits,

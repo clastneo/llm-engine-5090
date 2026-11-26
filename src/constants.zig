@@ -2,6 +2,18 @@
 
 pub const vram_alignment_bytes: u64 = 256;
 
+pub const QuantMode = enum(u8) {
+    exact = 0,
+    fp8 = 1,
+
+    pub fn name(self: QuantMode) []const u8 {
+        return switch (self) {
+            .exact => "exact",
+            .fp8 => "fp8",
+        };
+    }
+};
+
 pub const WeightKind = enum(u8) {
     bf16 = 0,
     fp8 = 1,
