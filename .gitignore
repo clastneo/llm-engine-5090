@@ -5,3 +5,5 @@ work/
 *.safetensors
 __pycache__/
 *.pyc
+
+deploy/dist/
