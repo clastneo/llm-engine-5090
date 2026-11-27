@@ -159,7 +159,7 @@ pub const TensorRef = struct {
     }
 };
 
-pub const max_shards: usize = 16;
+pub const max_shards: usize = 64;
 
 pub const SafetensorsSet = struct {
     shards: [max_shards]SafetensorsFile = @splat(.{}),
@@ -173,6 +173,9 @@ pub const SafetensorsSet = struct {
             self.count = 1;
             return true;
         }
+        // Standard HF/ModelOpt sharded index (handles model-00001-of-XXXXX, model-moe-01 + model-unquantized, etc.)
+        if (self.open_from_index(dir)) return true;
+
         var total: usize = 1;
         while (total <= max_shards) : (total += 1) {
             const s1 = std.fmt.bufPrint(&pbuf, "{s}/model-00001-of-{d:0>5}.safetensors\x00", .{ dir, total }) catch continue;
@@ -194,6 +197,77 @@ pub const SafetensorsSet = struct {
             }
         }
         return false;
+    }
+
+    fn open_from_index(self: *SafetensorsSet, dir: []const u8) bool {
+        var pbuf: [1024]u8 = undefined;
+        const idx_path = sys.join_path_z(&pbuf, dir, "/model.safetensors.index.json");
+        const fd = sys.open(idx_path, sys.O_RDONLY);
+        if (fd < 0) return false;
+        defer _ = sys.close(fd);
+        const sz = sys.lseek(fd, 0, sys.SEEK_END);
+        if (sz <= 8) return false;
+        const flen: usize = @intCast(sz);
+        const raw = sys.mmap(null, flen, sys.PROT_READ, sys.MAP_PRIVATE, fd, 0);
+        if (@intFromPtr(raw) == sys.MAP_FAILED_ADDR) return false;
+        defer _ = sys.munmap(raw, flen);
+
+        const data: []const u8 = @as([*]const u8, @ptrCast(raw))[0..flen];
+        const wm_pos = std.mem.indexOf(u8, data, "\"weight_map\"") orelse return false;
+        var p: usize = wm_pos + "\"weight_map\"".len;
+        skip_ws(data, &p);
+        if (p >= data.len or data[p] != ':') return false;
+        p += 1;
+        skip_ws(data, &p);
+        if (p >= data.len or data[p] != '{') return false;
+        p += 1;
+
+        var seen: [max_shards][]const u8 = @splat("");
+        var seen_cnt: usize = 0;
+
+        while (p < data.len) {
+            skip_ws(data, &p);
+            if (p >= data.len or data[p] == '}') break;
+            _ = read_raw_str(data, &p) orelse break; // tensor name
+            skip_ws(data, &p);
+            if (p >= data.len or data[p] != ':') break;
+            p += 1;
+            const fname = read_raw_str(data, &p) orelse break;
+            skip_ws(data, &p);
+            if (p < data.len and data[p] == ',') p += 1;
+
+            var dup = false;
+            var k: usize = 0;
+            while (k < seen_cnt) : (k += 1) {
+                if (std.mem.eql(u8, seen[k], fname)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (seen_cnt >= max_shards) {
+                    self.close_all();
+                    return false;
+                }
+                seen[seen_cnt] = fname;
+                seen_cnt += 1;
+            }
+        }
+        if (seen_cnt == 0) return false;
+
+        var i: usize = 0;
+        while (i < seen_cnt) : (i += 1) {
+            const sp = std.fmt.bufPrint(&pbuf, "{s}/{s}\x00", .{ dir, seen[i] }) catch {
+                self.close_all();
+                return false;
+            };
+            if (!self.shards[i].open_path(@ptrCast(sp[0 .. sp.len - 1 :0]))) {
+                self.close_all();
+                return false;
+            }
+            self.count = i + 1;
+        }
+        return true;
     }
 
     pub fn close_all(self: *SafetensorsSet) void {

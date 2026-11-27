@@ -18,6 +18,7 @@ pub const WeightKind = enum(u8) {
     bf16 = 0,
     fp8 = 1,
     nvfp4 = 2,
+    mxfp8 = 3,
 };
 
 pub const KVFormat = enum(u8) {

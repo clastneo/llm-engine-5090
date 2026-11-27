@@ -119,10 +119,12 @@ pub const Raon1LayerWeights = struct {
     shared_gate: cuda.CLinearWeight = .{}, // [1088, 2560]
     shared_up: cuda.CLinearWeight = .{}, // [1088, 2560]
     shared_down: cuda.CLinearWeight = .{}, // [2560, 1088]
-    w13_data: ?*anyopaque = null, // F8 [128, 2176, 2560]
-    w13_scale: ?[*]u8 = null, // U8 [128, 2176, 80]
-    w2_data: ?*anyopaque = null, // F8 [128, 2560, 1088]
-    w2_scale: ?[*]u8 = null, // U8 [128, 2560, 34]
+    w13_data: ?*anyopaque = null, // MXFP8 [128, 2176, 2560] or NVFP4 [128, 2176, 1280]
+    w13_scale: ?[*]u8 = null, // MXFP8 [128, 2176, 80] or NVFP4 [128, 2176, 160]
+    w13_gscales: ?[*]f32 = null, // NVFP4 only: [256] (2*e=gate_s2, 2*e+1=up_s2)
+    w2_data: ?*anyopaque = null, // MXFP8 [128, 2560, 1088] or NVFP4 [128, 2560, 544]
+    w2_scale: ?[*]u8 = null, // MXFP8 [128, 2560, 34] or NVFP4 [128, 2560, 68]
+    w2_gscales: ?[*]f32 = null, // NVFP4 only: [128] (down_s2)
 
     // Optional built-in reasoning_effort steering vector (L12,14,16,18,20)
     steer_vec: ?[*]f32 = null, // F32 [2560]
@@ -147,10 +149,11 @@ pub const Raon1Weights = struct {
     arena: arena_mod.GpuArena = .{},
     pinned_host_embed: ?*anyopaque = null,
     mode: constants.QuantMode = .fp8,
+    is_nvfp4: bool = false,
 
     embed: ?*anyopaque = null, // BF16 [259840, 2560] (GPU or mapped pinned host!)
     final_norm: ?*anyopaque = null, // BF16 [2560]
-    unembed: cuda.CLinearWeight = .{}, // BF16 or FP8 [259840, 2560]
+    unembed: cuda.CLinearWeight = .{}, // BF16, FP8, or native MXFP8 [259840, 2560]
 
     layers: [num_layers]Raon1LayerWeights = @splat(.{}),
     ablation: Raon1AblationWeights = .{},
@@ -167,7 +170,12 @@ pub const Raon1Weights = struct {
 
     pub fn estimate_vram_bytes(embed_on_host: bool, mode: constants.QuantMode) u64 {
         const dk: constants.WeightKind = if (mode == .exact) .bf16 else .fp8;
-        return compute_total_vram(embed_on_host, dk, true);
+        return compute_total_vram(embed_on_host, dk, false, true);
+    }
+
+    pub fn estimate_vram_bytes_ex(embed_on_host: bool, mode: constants.QuantMode, is_nvfp4: bool) u64 {
+        const dk: constants.WeightKind = if (is_nvfp4) .nvfp4 else if (mode == .exact) .bf16 else .fp8;
+        return compute_total_vram(embed_on_host, dk, is_nvfp4, true);
     }
 
     pub fn load(
@@ -180,7 +188,6 @@ pub const Raon1Weights = struct {
         sys.check(model_directory.len > 0);
         sys.check(self.arena.base == null);
         self.mode = mode;
-        const dense_kind: constants.WeightKind = if (mode == .exact) .bf16 else .fp8;
 
         const t0 = sys.monotonic_ns();
         var sf: safetensors.SafetensorsSet = .{};
@@ -189,6 +196,9 @@ pub const Raon1Weights = struct {
             return false;
         }
         defer sf.close_all();
+
+        self.is_nvfp4 = (sf.find("model.layers.1.moe.experts.0.gate_proj.weight_scale_2") != null);
+        const dense_kind: constants.WeightKind = if (self.is_nvfp4) .nvfp4 else if (mode == .exact) .bf16 else .fp8;
 
         var sf_abl: safetensors.SafetensorsFile = .{};
         var has_abl = false;
@@ -204,10 +214,10 @@ pub const Raon1Weights = struct {
         }
         defer if (has_abl) sf_abl.close();
 
-        const total_vram = compute_total_vram(embed_on_host, dense_kind, has_abl);
+        const total_vram = compute_total_vram(embed_on_host, dense_kind, self.is_nvfp4, has_abl);
         self.arena = arena_mod.GpuArena.init(total_vram);
 
-        // Scratch buffer on GPU for BF16 -> FP8 load-time row-wise quantization (max tensor = lm_head: 259840*2560*2 = 1.33 GB -> stream in row chunks!)
+        // Scratch buffer on GPU for BF16 -> FP8 load-time row-wise quantization (only needed for MXFP8 --mode fp8)
         const chunk_rows: u32 = 8192;
         const stage_bytes: usize = @as(usize, chunk_rows) * @as(usize, dense_inter) * 2;
         var d_stage: ?*anyopaque = null;
@@ -232,17 +242,44 @@ pub const Raon1Weights = struct {
         }
 
         self.final_norm = upload_raw(&self.arena, sf.require("model.norm.weight"));
-        self.unembed = upload_linear(&self.arena, sf.require("lm_head.weight"), vocab_size, hidden_dim, dense_kind, d_stage, chunk_rows);
+        if (self.is_nvfp4) {
+            // Official KRAFTON/Raon-1-mini-nvfp4 stores lm_head in native MXFP8 (F8_E4M3 + U8 UE8M0 block-32)!
+            const lm_d = upload_raw(&self.arena, sf.require("lm_head.weight"));
+            const lm_s: [*]u8 = @ptrCast(upload_raw(&self.arena, sf.require("lm_head.weight_scale")));
+            self.unembed = .{
+                .kind = @intFromEnum(constants.WeightKind.mxfp8),
+                .rows = @intCast(vocab_size),
+                .cols = @intCast(hidden_dim),
+                .data = lm_d,
+                .scales = lm_s,
+                .global_scale = 1.0,
+            };
+        } else {
+            self.unembed = upload_linear(&self.arena, sf.require("lm_head.weight"), vocab_size, hidden_dim, dense_kind, d_stage, chunk_rows);
+        }
 
         // Temporary host buffer for packing/transposing per-layer small tensors & MoE w13/w2
-        const max_w13_d_bytes: usize = @as(usize, num_experts) * (2 * moe_inter) * hidden_dim;
-        const max_w13_s_bytes: usize = @as(usize, num_experts) * (2 * moe_inter) * (hidden_dim / 32);
-        const max_w2_d_bytes: usize = @as(usize, num_experts) * hidden_dim * moe_inter;
-        const max_w2_s_bytes: usize = @as(usize, num_experts) * hidden_dim * (moe_inter / 32);
-        const h_pack_buf = sys.alloc_zeroed(u8, max_w13_d_bytes);
+        const max_w13_d_bytes: usize = if (self.is_nvfp4)
+            @as(usize, num_experts) * (2 * moe_inter) * (hidden_dim / 2)
+        else
+            @as(usize, num_experts) * (2 * moe_inter) * hidden_dim;
+        const max_w13_s_bytes: usize = if (self.is_nvfp4)
+            @as(usize, num_experts) * (2 * moe_inter) * (hidden_dim / 16)
+        else
+            @as(usize, num_experts) * (2 * moe_inter) * (hidden_dim / 32);
+        const max_w2_d_bytes: usize = if (self.is_nvfp4)
+            @as(usize, num_experts) * hidden_dim * (moe_inter / 2)
+        else
+            @as(usize, num_experts) * hidden_dim * moe_inter;
+        const max_w2_s_bytes: usize = if (self.is_nvfp4)
+            @as(usize, num_experts) * hidden_dim * (moe_inter / 16)
+        else
+            @as(usize, num_experts) * hidden_dim * (moe_inter / 32);
+        const h_pack_buf = sys.alloc_zeroed(u8, @max(max_w13_d_bytes, 64 * 1024 * 1024));
         defer sys.free_slice(u8, h_pack_buf);
         const h_scale_buf = sys.alloc_zeroed(u8, max_w13_s_bytes);
         defer sys.free_slice(u8, h_scale_buf);
+        var h_gscales: [2 * num_experts]f32 = @splat(1.0);
 
         var rda_i: u32 = 0;
         var mla_i: u32 = 0;
@@ -267,29 +304,29 @@ pub const Raon1Weights = struct {
             lw.post_attn_norm = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.post_attention_layernorm.weight", .{l})));
 
             if (!lw.is_mla) {
-                lw.q_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{l})), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.k_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{l})), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.v_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{l})), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.g_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.g_proj.weight", .{l})), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.f_a_proj = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.f_a_proj.weight", .{l})));
-                lw.f_b_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.f_b_proj.weight", .{l})), proj_dim, rda_decay_rank, dense_kind, d_stage, chunk_rows);
-                lw.b_proj = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.b_proj.weight", .{l})));
-                lw.rda_w_proj = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.rda_w_proj.weight", .{l})));
+                lw.q_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.q_proj", .{l}), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.k_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.k_proj", .{l}), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.v_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.v_proj", .{l}), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.g_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.g_proj", .{l}), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.f_a_proj = upload_small_bf16_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.f_a_proj", .{l}), rda_decay_rank, hidden_dim, h_pack_buf);
+                lw.f_b_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.f_b_proj", .{l}), proj_dim, rda_decay_rank, dense_kind, d_stage, chunk_rows);
+                lw.b_proj = upload_small_bf16_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.b_proj", .{l}), num_heads, hidden_dim, h_pack_buf);
+                lw.rda_w_proj = upload_small_bf16_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.rda_w_proj", .{l}), num_heads, hidden_dim, h_pack_buf);
                 lw.q_conv_w = upload_bf16_as_f32(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.q_conv1d.weight", .{l})), proj_dim * 4, h_pack_buf);
                 lw.k_conv_w = upload_bf16_as_f32(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.k_conv1d.weight", .{l})), proj_dim * 4, h_pack_buf);
                 lw.v_conv_w = upload_bf16_as_f32(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.v_conv1d.weight", .{l})), proj_dim * 4, h_pack_buf);
                 lw.a_log = @ptrCast(@alignCast(upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.A_log", .{l})))));
                 lw.dt_bias = @ptrCast(@alignCast(upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.dt_bias", .{l})))));
                 lw.o_norm = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.o_norm.weight", .{l})));
-                lw.o_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{l})), hidden_dim, proj_dim, dense_kind, d_stage, chunk_rows);
+                lw.o_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.o_proj", .{l}), hidden_dim, proj_dim, dense_kind, d_stage, chunk_rows);
             } else {
-                lw.q_a_proj = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.q_a_proj.weight", .{l})));
+                lw.q_a_proj = upload_small_bf16_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.q_a_proj", .{l}), q_lora_rank, hidden_dim, h_pack_buf);
                 lw.q_a_norm = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.q_a_layernorm.weight", .{l})));
-                lw.q_b_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.q_b_proj.weight", .{l})), num_heads * q_head_dim, q_lora_rank, dense_kind, d_stage, chunk_rows);
-                lw.kv_a_proj = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.kv_a_proj_with_mqa.weight", .{l})));
+                lw.q_b_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.q_b_proj", .{l}), num_heads * q_head_dim, q_lora_rank, dense_kind, d_stage, chunk_rows);
+                lw.kv_a_proj = upload_small_bf16_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.kv_a_proj_with_mqa", .{l}), mla_lat_stride, hidden_dim, h_pack_buf);
                 lw.kv_a_norm = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.kv_a_layernorm.weight", .{l})));
-                lw.g_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.g_proj.weight", .{l})), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.o_proj = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{l})), hidden_dim, proj_dim, dense_kind, d_stage, chunk_rows);
+                lw.g_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.g_proj", .{l}), proj_dim, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.o_proj = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.self_attn.o_proj", .{l}), hidden_dim, proj_dim, dense_kind, d_stage, chunk_rows);
 
                 // Split kv_b_proj [40, 256, 512] BF16 -> W_UK_T [40, 512, 128] & W_UV [40, 128, 512]
                 const kvb_ref = sf.require(fmt(&nbuf, "model.layers.{d}.self_attn.kv_b_proj.weight", .{l}));
@@ -319,15 +356,15 @@ pub const Raon1Weights = struct {
             }
 
             if (!lw.is_moe) {
-                lw.mlp_gate = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.mlp.gate_proj.weight", .{l})), dense_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.mlp_up = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.mlp.up_proj.weight", .{l})), dense_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.mlp_down = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.mlp.down_proj.weight", .{l})), hidden_dim, dense_inter, dense_kind, d_stage, chunk_rows);
+                lw.mlp_gate = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.mlp.gate_proj", .{l}), dense_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.mlp_up = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.mlp.up_proj", .{l}), dense_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.mlp_down = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.mlp.down_proj", .{l}), hidden_dim, dense_inter, dense_kind, d_stage, chunk_rows);
             } else {
                 lw.router_w = upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.moe.gate.weight", .{l})));
                 lw.router_bias = @ptrCast(@alignCast(upload_raw(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.moe.gate.e_score_correction_bias", .{l})))));
-                lw.shared_gate = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.moe.shared_experts.gate_proj.weight", .{l})), moe_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.shared_up = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.moe.shared_experts.up_proj.weight", .{l})), moe_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
-                lw.shared_down = upload_linear(&self.arena, sf.require(fmt(&nbuf, "model.layers.{d}.moe.shared_experts.down_proj.weight", .{l})), hidden_dim, moe_inter, dense_kind, d_stage, chunk_rows);
+                lw.shared_gate = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.moe.shared_experts.gate_proj", .{l}), moe_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.shared_up = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.moe.shared_experts.up_proj", .{l}), moe_inter, hidden_dim, dense_kind, d_stage, chunk_rows);
+                lw.shared_down = upload_linear_auto(&self.arena, &sf, fmt(&nbuf, "model.layers.{d}.moe.shared_experts.down_proj", .{l}), hidden_dim, moe_inter, dense_kind, d_stage, chunk_rows);
 
                 if (is_steering_layer(l)) {
                     if (sf.find(fmt(&nbuf, "model.layers.{d}.moe.reasoning_effort_steering", .{l}))) |sref| {
@@ -335,45 +372,95 @@ pub const Raon1Weights = struct {
                     }
                 }
 
-                // Pack 128 MXFP8 experts: interleaved w13 [128, 2176, 2560] & scales [128, 2176, 80]
-                const exp_w13_d: usize = (2 * moe_inter) * hidden_dim;
-                const exp_w13_s: usize = (2 * moe_inter) * (hidden_dim / 32);
-                const row_s: usize = hidden_dim / 32;
-                var e: u32 = 0;
-                while (e < num_experts) : (e += 1) {
-                    const gd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight", .{ l, e })).slice();
-                    const gs = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight_scale_inv", .{ l, e })).slice();
-                    const ud = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight", .{ l, e })).slice();
-                    const us = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight_scale_inv", .{ l, e })).slice();
-                    const d_dst = h_pack_buf[@as(usize, e) * exp_w13_d ..];
-                    const s_dst = h_scale_buf[@as(usize, e) * exp_w13_s ..];
-                    var j: usize = 0;
-                    while (j < moe_inter) : (j += 1) {
-                        @memcpy(d_dst[(2 * j) * hidden_dim .. (2 * j + 1) * hidden_dim], gd[j * hidden_dim .. (j + 1) * hidden_dim]);
-                        @memcpy(d_dst[(2 * j + 1) * hidden_dim .. (2 * j + 2) * hidden_dim], ud[j * hidden_dim .. (j + 1) * hidden_dim]);
-                        @memcpy(s_dst[(2 * j) * row_s .. (2 * j + 1) * row_s], gs[j * row_s .. (j + 1) * row_s]);
-                        @memcpy(s_dst[(2 * j + 1) * row_s .. (2 * j + 2) * row_s], us[j * row_s .. (j + 1) * row_s]);
+                if (self.is_nvfp4) {
+                    // Pack 128 NVFP4 experts: interleaved w13 [128, 2176, H/2] + scales [128, 2176, H/16] + gscales [256]
+                    const row_d: usize = hidden_dim / 2;
+                    const row_s: usize = hidden_dim / 16;
+                    const exp_w13_d: usize = (2 * moe_inter) * row_d;
+                    const exp_w13_s: usize = (2 * moe_inter) * row_s;
+                    var e: u32 = 0;
+                    while (e < num_experts) : (e += 1) {
+                        const gd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight", .{ l, e })).slice();
+                        const gs = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight_scale", .{ l, e })).slice();
+                        const ud = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight", .{ l, e })).slice();
+                        const us = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight_scale", .{ l, e })).slice();
+                        h_gscales[2 * e] = read_bf16_scalar(sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight_scale_2", .{ l, e })));
+                        h_gscales[2 * e + 1] = read_bf16_scalar(sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight_scale_2", .{ l, e })));
+                        const d_dst = h_pack_buf[@as(usize, e) * exp_w13_d ..];
+                        const s_dst = h_scale_buf[@as(usize, e) * exp_w13_s ..];
+                        var j: usize = 0;
+                        while (j < moe_inter) : (j += 1) {
+                            @memcpy(d_dst[(2 * j) * row_d .. (2 * j + 1) * row_d], gd[j * row_d .. (j + 1) * row_d]);
+                            @memcpy(d_dst[(2 * j + 1) * row_d .. (2 * j + 2) * row_d], ud[j * row_d .. (j + 1) * row_d]);
+                            @memcpy(s_dst[(2 * j) * row_s .. (2 * j + 1) * row_s], gs[j * row_s .. (j + 1) * row_s]);
+                            @memcpy(s_dst[(2 * j + 1) * row_s .. (2 * j + 2) * row_s], us[j * row_s .. (j + 1) * row_s]);
+                        }
                     }
-                }
-                lw.w13_data = self.arena.alloc_raw(max_w13_d_bytes);
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w13_data.?, @ptrCast(h_pack_buf.ptr), max_w13_d_bytes));
-                lw.w13_scale = @ptrCast(self.arena.alloc_raw(max_w13_s_bytes));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w13_scale.?), @ptrCast(h_scale_buf.ptr), max_w13_s_bytes));
+                    lw.w13_data = self.arena.alloc_raw(max_w13_d_bytes);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w13_data.?, @ptrCast(h_pack_buf.ptr), max_w13_d_bytes));
+                    lw.w13_scale = @ptrCast(self.arena.alloc_raw(max_w13_s_bytes));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w13_scale.?), @ptrCast(h_scale_buf.ptr), max_w13_s_bytes));
+                    lw.w13_gscales = @ptrCast(@alignCast(self.arena.alloc_raw(2 * num_experts * 4)));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w13_gscales.?), @ptrCast(&h_gscales), 2 * num_experts * 4));
 
-                // Pack 128 MXFP8 experts w2 [128, 2560, 1088] & scales [128, 2560, 34]
-                const exp_w2_d: usize = hidden_dim * moe_inter;
-                const exp_w2_s: usize = hidden_dim * (moe_inter / 32);
-                e = 0;
-                while (e < num_experts) : (e += 1) {
-                    const dd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight", .{ l, e })).slice();
-                    const ds = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight_scale_inv", .{ l, e })).slice();
-                    @memcpy(h_pack_buf[@as(usize, e) * exp_w2_d .. (@as(usize, e) + 1) * exp_w2_d], dd[0..exp_w2_d]);
-                    @memcpy(h_scale_buf[@as(usize, e) * exp_w2_s .. (@as(usize, e) + 1) * exp_w2_s], ds[0..exp_w2_s]);
+                    // Pack 128 NVFP4 experts w2 [128, 2560, 544] + scales [128, 2560, 68] + gscales [128]
+                    const exp_w2_d: usize = hidden_dim * (moe_inter / 2);
+                    const exp_w2_s: usize = hidden_dim * (moe_inter / 16);
+                    e = 0;
+                    while (e < num_experts) : (e += 1) {
+                        const dd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight", .{ l, e })).slice();
+                        const ds = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight_scale", .{ l, e })).slice();
+                        h_gscales[e] = read_bf16_scalar(sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight_scale_2", .{ l, e })));
+                        @memcpy(h_pack_buf[@as(usize, e) * exp_w2_d .. (@as(usize, e) + 1) * exp_w2_d], dd[0..exp_w2_d]);
+                        @memcpy(h_scale_buf[@as(usize, e) * exp_w2_s .. (@as(usize, e) + 1) * exp_w2_s], ds[0..exp_w2_s]);
+                    }
+                    lw.w2_data = self.arena.alloc_raw(max_w2_d_bytes);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w2_data.?, @ptrCast(h_pack_buf.ptr), max_w2_d_bytes));
+                    lw.w2_scale = @ptrCast(self.arena.alloc_raw(max_w2_s_bytes));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w2_scale.?), @ptrCast(h_scale_buf.ptr), max_w2_s_bytes));
+                    lw.w2_gscales = @ptrCast(@alignCast(self.arena.alloc_raw(num_experts * 4)));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w2_gscales.?), @ptrCast(&h_gscales), num_experts * 4));
+                } else {
+                    // Pack 128 MXFP8 experts: interleaved w13 [128, 2176, 2560] & scales [128, 2176, 80]
+                    const exp_w13_d: usize = (2 * moe_inter) * hidden_dim;
+                    const exp_w13_s: usize = (2 * moe_inter) * (hidden_dim / 32);
+                    const row_s: usize = hidden_dim / 32;
+                    var e: u32 = 0;
+                    while (e < num_experts) : (e += 1) {
+                        const gd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight", .{ l, e })).slice();
+                        const gs = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.gate_proj.weight_scale_inv", .{ l, e })).slice();
+                        const ud = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight", .{ l, e })).slice();
+                        const us = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.up_proj.weight_scale_inv", .{ l, e })).slice();
+                        const d_dst = h_pack_buf[@as(usize, e) * exp_w13_d ..];
+                        const s_dst = h_scale_buf[@as(usize, e) * exp_w13_s ..];
+                        var j: usize = 0;
+                        while (j < moe_inter) : (j += 1) {
+                            @memcpy(d_dst[(2 * j) * hidden_dim .. (2 * j + 1) * hidden_dim], gd[j * hidden_dim .. (j + 1) * hidden_dim]);
+                            @memcpy(d_dst[(2 * j + 1) * hidden_dim .. (2 * j + 2) * hidden_dim], ud[j * hidden_dim .. (j + 1) * hidden_dim]);
+                            @memcpy(s_dst[(2 * j) * row_s .. (2 * j + 1) * row_s], gs[j * row_s .. (j + 1) * row_s]);
+                            @memcpy(s_dst[(2 * j + 1) * row_s .. (2 * j + 2) * row_s], us[j * row_s .. (j + 1) * row_s]);
+                        }
+                    }
+                    lw.w13_data = self.arena.alloc_raw(max_w13_d_bytes);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w13_data.?, @ptrCast(h_pack_buf.ptr), max_w13_d_bytes));
+                    lw.w13_scale = @ptrCast(self.arena.alloc_raw(max_w13_s_bytes));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w13_scale.?), @ptrCast(h_scale_buf.ptr), max_w13_s_bytes));
+
+                    // Pack 128 MXFP8 experts w2 [128, 2560, 1088] & scales [128, 2560, 34]
+                    const exp_w2_d: usize = hidden_dim * moe_inter;
+                    const exp_w2_s: usize = hidden_dim * (moe_inter / 32);
+                    e = 0;
+                    while (e < num_experts) : (e += 1) {
+                        const dd = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight", .{ l, e })).slice();
+                        const ds = sf.require(fmt(&nbuf, "model.layers.{d}.moe.experts.{d}.down_proj.weight_scale_inv", .{ l, e })).slice();
+                        @memcpy(h_pack_buf[@as(usize, e) * exp_w2_d .. (@as(usize, e) + 1) * exp_w2_d], dd[0..exp_w2_d]);
+                        @memcpy(h_scale_buf[@as(usize, e) * exp_w2_s .. (@as(usize, e) + 1) * exp_w2_s], ds[0..exp_w2_s]);
+                    }
+                    lw.w2_data = self.arena.alloc_raw(max_w2_d_bytes);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w2_data.?, @ptrCast(h_pack_buf.ptr), max_w2_d_bytes));
+                    lw.w2_scale = @ptrCast(self.arena.alloc_raw(max_w2_s_bytes));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w2_scale.?), @ptrCast(h_scale_buf.ptr), max_w2_s_bytes));
                 }
-                lw.w2_data = self.arena.alloc_raw(max_w2_d_bytes);
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(lw.w2_data.?, @ptrCast(h_pack_buf.ptr), max_w2_d_bytes));
-                lw.w2_scale = @ptrCast(self.arena.alloc_raw(max_w2_s_bytes));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(@ptrCast(lw.w2_scale.?), @ptrCast(h_scale_buf.ptr), max_w2_s_bytes));
             }
         }
 
@@ -383,9 +470,9 @@ pub const Raon1Weights = struct {
 
         sys.check_cuda(cuda.le5090_cuda_device_sync());
         const sec = @as(f64, @floatFromInt(sys.monotonic_ns() - t0)) / 1e9;
-        sys.print("[raon1-weights] Loaded 25L Raon-1-mini in {d:.2}s (mode={s}, VRAM={d:.2} GiB, embed={s}, ablation={s})\n", .{
+        sys.print("[raon1-weights] Loaded 25L Raon-1-mini in {d:.2}s (quant={s}, VRAM={d:.2} GiB, embed={s}, ablation={s})\n", .{
             sec,
-            if (mode == .fp8) "fp8" else "exact",
+            if (self.is_nvfp4) "nvfp4" else if (mode == .fp8) "mxfp8+fp8" else "mxfp8+bf16",
             @as(f64, @floatFromInt(self.arena.used)) / (1024.0 * 1024.0 * 1024.0),
             if (embed_on_host) "HOST" else "GPU",
             if (self.ablation.active) "ON" else "OFF",
@@ -547,20 +634,112 @@ fn upload_linear(
     };
 }
 
+inline fn e4m3_to_f32(b: u8) f32 {
+    const sign: f32 = if ((b & 0x80) != 0) -1.0 else 1.0;
+    const exp: u32 = (b >> 3) & 0xF;
+    const mant: u32 = b & 0x7;
+    if (exp == 0) {
+        return sign * (@as(f32, @floatFromInt(mant)) / 8.0) * std.math.ldexp(@as(f32, 1.0), -6);
+    }
+    return sign * (1.0 + @as(f32, @floatFromInt(mant)) / 8.0) * std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(exp)) - 7);
+}
+
+inline fn f32_to_bf16(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    const r: u32 = u +% 0x7FFF +% ((u >> 16) & 1);
+    return @intCast(r >> 16);
+}
+
+fn upload_small_bf16_auto(
+    arena: *arena_mod.GpuArena,
+    sf: *const safetensors.SafetensorsSet,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+    scratch: []u8,
+) *anyopaque {
+    var kb: [256]u8 = undefined;
+    const w_ref = sf.require(fmt(&kb, "{s}.weight", .{prefix}));
+    if (sf.find(fmt(&kb, "{s}.weight_scale_2", .{prefix}))) |s2_ref| {
+        const sc_ref = sf.require(fmt(&kb, "{s}.weight_scale", .{prefix}));
+        const gscale = read_bf16_scalar(s2_ref);
+        const w_bytes = w_ref.slice();
+        const sc_bytes = sc_ref.slice();
+        const dst_u16: [*]u16 = @ptrCast(@alignCast(scratch.ptr));
+        const e2m1_lut = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+        const n_blocks: usize = @as(usize, rows) * (cols / 16);
+        var bi: usize = 0;
+        while (bi < n_blocks) : (bi += 1) {
+            const sc = e4m3_to_f32(sc_bytes[bi]) * gscale;
+            const wb = w_bytes[bi * 8 ..][0..8];
+            const out = dst_u16 + bi * 16;
+            var j: usize = 0;
+            while (j < 8) : (j += 1) {
+                const byte = wb[j];
+                const lo = byte & 0xF;
+                const hi = byte >> 4;
+                const v0 = (if ((lo & 8) != 0) -e2m1_lut[lo & 7] else e2m1_lut[lo & 7]) * sc;
+                const v1 = (if ((hi & 8) != 0) -e2m1_lut[hi & 7] else e2m1_lut[hi & 7]) * sc;
+                out[2 * j] = f32_to_bf16(v0);
+                out[2 * j + 1] = f32_to_bf16(v1);
+            }
+        }
+        const total_b: usize = @as(usize, rows) * cols * 2;
+        const dst = arena.alloc_raw(total_b);
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d(dst, @ptrCast(dst_u16), total_b));
+        return dst;
+    }
+    return upload_raw(arena, w_ref);
+}
+
+fn upload_linear_auto(
+    arena: *arena_mod.GpuArena,
+    sf: *const safetensors.SafetensorsSet,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+    kind: constants.WeightKind,
+    d_stage: ?*anyopaque,
+    chunk_rows: u32,
+) cuda.CLinearWeight {
+    var kb: [256]u8 = undefined;
+    const w_ref = sf.require(fmt(&kb, "{s}.weight", .{prefix}));
+    if (kind == .nvfp4) {
+        const sc_ref = sf.require(fmt(&kb, "{s}.weight_scale", .{prefix}));
+        const s2_ref = sf.require(fmt(&kb, "{s}.weight_scale_2", .{prefix}));
+        const data_ptr = upload_raw(arena, w_ref);
+        const scales_ptr: [*]u8 = @ptrCast(upload_raw(arena, sc_ref));
+        return .{
+            .kind = @intFromEnum(constants.WeightKind.nvfp4),
+            .rows = @intCast(rows),
+            .cols = @intCast(cols),
+            .data = data_ptr,
+            .scales = scales_ptr,
+            .global_scale = read_bf16_scalar(s2_ref),
+        };
+    }
+    return upload_linear(arena, w_ref, rows, cols, kind, d_stage, chunk_rows);
+}
+
 inline fn align256(n: u64) u64 {
     return (n + 255) & ~@as(u64, 255);
 }
 
 inline fn lin_bytes(rows: u32, cols: u32, kind: constants.WeightKind) u64 {
     if (kind == .bf16) return align256(@as(u64, rows) * cols * 2);
+    if (kind == .nvfp4) return align256(@as(u64, rows) * (cols / 2)) + align256(@as(u64, rows) * (cols / 16));
     return align256(@as(u64, rows) * cols) + align256(@as(u64, rows) * 4);
 }
 
-fn compute_total_vram(embed_on_host: bool, dk: constants.WeightKind, has_abl: bool) u64 {
+fn compute_total_vram(embed_on_host: bool, dk: constants.WeightKind, is_nvfp4: bool, has_abl: bool) u64 {
     var tot: u64 = 0;
     if (!embed_on_host) tot += align256(@as(u64, vocab_size) * hidden_dim * 2);
     tot += align256(@as(u64, hidden_dim) * 2); // final_norm
-    tot += lin_bytes(vocab_size, hidden_dim, dk); // unembed
+    if (is_nvfp4) {
+        tot += align256(@as(u64, vocab_size) * hidden_dim) + align256(@as(u64, vocab_size) * (hidden_dim / 32)); // native MXFP8 lm_head
+    } else {
+        tot += lin_bytes(vocab_size, hidden_dim, dk); // unembed
+    }
 
     var l: u32 = 0;
     while (l < num_layers) : (l += 1) {
@@ -598,10 +777,19 @@ fn compute_total_vram(embed_on_host: bool, dk: constants.WeightKind, has_abl: bo
             tot += 2 * lin_bytes(moe_inter, hidden_dim, dk); // shared gate, up
             tot += lin_bytes(hidden_dim, moe_inter, dk); // shared down
             if (is_steering_layer(l)) tot += align256(@as(u64, hidden_dim) * 4);
-            tot += align256(@as(u64, num_experts) * (2 * moe_inter) * hidden_dim); // w13_data
-            tot += align256(@as(u64, num_experts) * (2 * moe_inter) * (hidden_dim / 32)); // w13_scale
-            tot += align256(@as(u64, num_experts) * hidden_dim * moe_inter); // w2_data
-            tot += align256(@as(u64, num_experts) * hidden_dim * (moe_inter / 32)); // w2_scale
+            if (is_nvfp4) {
+                tot += align256(@as(u64, num_experts) * (2 * moe_inter) * (hidden_dim / 2)); // w13_data
+                tot += align256(@as(u64, num_experts) * (2 * moe_inter) * (hidden_dim / 16)); // w13_scale
+                tot += align256(@as(u64, 2 * num_experts) * 4); // w13_gscales
+                tot += align256(@as(u64, num_experts) * hidden_dim * (moe_inter / 2)); // w2_data
+                tot += align256(@as(u64, num_experts) * hidden_dim * (moe_inter / 16)); // w2_scale
+                tot += align256(@as(u64, num_experts) * 4); // w2_gscales
+            } else {
+                tot += align256(@as(u64, num_experts) * (2 * moe_inter) * hidden_dim); // w13_data
+                tot += align256(@as(u64, num_experts) * (2 * moe_inter) * (hidden_dim / 32)); // w13_scale
+                tot += align256(@as(u64, num_experts) * hidden_dim * moe_inter); // w2_data
+                tot += align256(@as(u64, num_experts) * hidden_dim * (moe_inter / 32)); // w2_scale
+            }
         }
     }
 

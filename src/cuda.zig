@@ -1104,6 +1104,24 @@ pub extern "c" fn raon1_moe_mxfp8(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn raon1_moe_nvfp4(
+    w13_data: *const anyopaque,
+    w13_scales: [*]const u8,
+    w13_gscales: [*]const f32,
+    w2_data: *const anyopaque,
+    w2_scales: [*]const u8,
+    w2_gscales: [*]const f32,
+    x_h: *const anyopaque,
+    topk_ids: [*]const i32,
+    topk_weights: [*]const f32,
+    inter_h: *anyopaque,
+    exp_offsets: [*]i32,
+    sorted_pairs: [*]i32,
+    shared_out: [*]const f32,
+    y_out: [*]f32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn raon1_mark_seen_tokens(
     seen_mask: [*]u8,
     toks: [*]const i32,

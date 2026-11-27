@@ -137,6 +137,9 @@ pub const Raon1Engine = struct {
     verify_graphs_stoch: [spec_max_batch + 1]?*anyopaque = @splat(null),
     dflash2: dflash2_mod.DFlash2Runtime = .{},
     dflash2_draft_graph: ?*anyopaque = null,
+    dflash2_fused_greedy: ?*anyopaque = null,
+    dflash2_fused_stoch: ?*anyopaque = null,
+    dflash2_commit_graphs: [spec_max_batch + 1]?*anyopaque = @splat(null),
 
     // Host pinned buffers + SuffixDecoding index + Prefix cache
     h_tok_in: [*]i32 = undefined,
@@ -219,7 +222,11 @@ pub const Raon1Engine = struct {
         tot += align256(chunk * rw.hidden_dim * 4); // shared_out
         tot += align256(chunk * rw.num_experts * 4) + 2 * align256(chunk * rw.top_k * 4);
         tot += align256(258 * 4) + align256(chunk * rw.top_k * 4) + align256(chunk * rw.top_k * rw.moe_inter * 2);
-        tot += align256(chunk * rw.dense_inter * 2) + align256(@as(u64, rw.dense_inter) * rw.hidden_dim * 2);
+        const w_scratch_bytes: u64 = @max(
+            @as(u64, rw.dense_inter) * rw.hidden_dim,
+            @as(u64, dflash2_mod.raon1_spec.hidden_size) * dflash2_mod.raon1_spec.fc_in_dim(),
+        ) * 2;
+        tot += align256(chunk * rw.dense_inter * 2) + align256(w_scratch_bytes);
         tot += align256(@as(u64, spec_max_batch) * rw.vocab_size * 4);
         tot += 2 * align256(@as(u64, spec_max_batch) * rw.lm_head_blocks * 4);
         tot += align256(2 * @as(u64, rw.num_layers) * rw.hidden_dim * 4); // dump_buf
@@ -310,7 +317,7 @@ pub const Raon1Engine = struct {
         self.d_inter_h = self.arena.alloc_raw(chunk * rw.top_k * rw.moe_inter * 2);
 
         self.d_bf16_scratch = self.arena.alloc_raw(chunk * rw.dense_inter * 2);
-        self.d_w_bf16_scratch = self.arena.alloc_raw(@as(usize, rw.dense_inter) * rw.hidden_dim * 2);
+        self.d_w_bf16_scratch = self.arena.alloc_raw(@intCast(w_scratch_bytes));
 
         self.d_logits = @ptrCast(@alignCast(self.arena.alloc_raw(@as(usize, spec_max_batch) * rw.vocab_size * 4)));
         self.d_lm_val = @ptrCast(@alignCast(self.arena.alloc_raw(@as(usize, spec_max_batch) * rw.lm_head_blocks * 4)));
@@ -326,10 +333,8 @@ pub const Raon1Engine = struct {
         self.h_history = sys.alloc_zeroed(i32, self.max_seq);
         self.lookup_idx = qe.QwenSuffixIndex.init(self.max_seq);
 
-        // Note: On MXFP8 128-expert Top-6 MoE, B=8 verify reads ~7.5x more expert HBM per step
-        // than B=1 (~17.8ms vs ~3.55ms), so unconditional DFlash2 is slower than B=1 + SuffixLookup
-        // unless using a 4-bit NVFP4 checkpoint. Keep DFlash2 opt-in via LLM5090_RAON_DFLASH2=1.
-        if (std.c.getenv("LLM5090_RAON_DFLASH2") != null) {
+        // Auto-load 5L DFlash2 on 4-bit NVFP4 (unless LLM5090_NO_RAON_DFLASH2=1); opt-in on 8-bit MXFP8 via LLM5090_RAON_DFLASH2=1.
+        if ((w.is_nvfp4 and std.c.getenv("LLM5090_NO_RAON_DFLASH2") == null) or std.c.getenv("LLM5090_RAON_DFLASH2") != null) {
             _ = self.dflash2.load("/opt/models/raon-1-mini-dflash2", dflash2_mod.raon1_spec);
         }
 
@@ -352,6 +357,9 @@ pub const Raon1Engine = struct {
         for (&self.verify_graphs_greedy) |*vg| if (vg.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); };
         for (&self.verify_graphs_stoch) |*vg| if (vg.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); };
         if (self.dflash2_draft_graph) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        if (self.dflash2_fused_greedy) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        if (self.dflash2_fused_stoch) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        for (&self.dflash2_commit_graphs) |*cg| if (cg.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); };
         self.dflash2.deinit();
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_in));
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_out));
@@ -662,14 +670,24 @@ pub const Raon1Engine = struct {
                 cuda.raon1_situ_glu_f16(self.d_dense_g, self.d_dense_u, self.d_dense_act_h, B_u * rw.moe_inter, s);
                 cuda.raon1_linear_h(&lw.shared_down, self.d_dense_act_h, self.d_shared_out, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);
 
-                // Routed 128-expert Top-6 MXFP8 MoE + fused add shared_out
+                // Routed 128-expert Top-6 MoE (NVFP4 or MXFP8) + fused add shared_out
                 cuda.raon1_moe_router(self.d_branch_in_h, lw.router_w.?, lw.router_bias.?, self.d_router_logits, self.d_topk_ids, self.d_topk_weights, B, s);
-                cuda.raon1_moe_mxfp8(
-                    lw.w13_data.?, lw.w13_scale.?, lw.w2_data.?, lw.w2_scale.?,
-                    self.d_branch_in_h, self.d_topk_ids, self.d_topk_weights,
-                    self.d_inter_h, self.d_exp_offsets, self.d_sorted_pairs,
-                    self.d_shared_out, self.d_branch_out, B, s,
-                );
+                if (w.is_nvfp4) {
+                    cuda.raon1_moe_nvfp4(
+                        lw.w13_data.?, lw.w13_scale.?, lw.w13_gscales.?,
+                        lw.w2_data.?, lw.w2_scale.?, lw.w2_gscales.?,
+                        self.d_branch_in_h, self.d_topk_ids, self.d_topk_weights,
+                        self.d_inter_h, self.d_exp_offsets, self.d_sorted_pairs,
+                        self.d_shared_out, self.d_branch_out, B, s,
+                    );
+                } else {
+                    cuda.raon1_moe_mxfp8(
+                        lw.w13_data.?, lw.w13_scale.?, lw.w2_data.?, lw.w2_scale.?,
+                        self.d_branch_in_h, self.d_topk_ids, self.d_topk_weights,
+                        self.d_inter_h, self.d_exp_offsets, self.d_sorted_pairs,
+                        self.d_shared_out, self.d_branch_out, B, s,
+                    );
+                }
             }
 
             // 6. MLP Raon_mHC Mix + Built-in reasoning_effort_steering + Optional Ablation / Dump
@@ -710,6 +728,9 @@ pub const Raon1Engine = struct {
 
     fn launch_decode_body(self: *Raon1Engine, stoch: bool) void {
         self.run_all_layers(1, false, false);
+        if (self.dflash2.active) {
+            self.dflash2.commit_context_ex(1, 0, self.d_pos, null, self.stream);
+        }
         cuda.raon1_lm_head_sample(
             &self.weights.unembed,
             self.d_branch_in_h,
@@ -820,6 +841,86 @@ pub const Raon1Engine = struct {
         }
     }
 
+    fn run_dflash2_fused_verify_b8(self: *Raon1Engine, stoch: bool) void {
+        const w = self.weights;
+        const d_anchor: *const i32 = @ptrCast(self.d_tokens);
+        const conv_bytes = @as(usize, rw.num_rda_layers) * self.rda_conv_stride_f32 * 4;
+        const rec_bytes = @as(usize, rw.num_rda_layers) * self.rda_rec_stride_f32 * 4;
+        const slot = if (stoch) &self.dflash2_fused_stoch else &self.dflash2_fused_greedy;
+        if (self.use_graphs) {
+            if (slot.* == null) {
+                sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+                sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+                self.dflash2.run_backbone(w.embed.?, d_anchor, self.d_pos, self.stream);
+                cuda.raon1_lm_head_sample(
+                    &w.unembed,
+                    self.dflash2.d_norm_h.?,
+                    null,
+                    null,
+                    self.d_out_tokens,
+                    self.d_logits,
+                    self.d_lm_val,
+                    self.d_lm_idx,
+                    null,
+                    self.d_pos,
+                    @intCast(dflash2_mod.num_drafts),
+                    self.stream,
+                );
+                self.dflash2.finish_select(
+                    self.d_logits,
+                    rw.vocab_size,
+                    d_anchor,
+                    self.d_tokens + 1,
+                    dflash2_mod.num_drafts,
+                    self.stream,
+                );
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.rda_conv_snap), @ptrCast(self.rda_conv_base), conv_bytes, self.stream));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.rda_rec_snap), @ptrCast(self.rda_rec_base), rec_bytes, self.stream));
+                self.run_all_layers(8, true, false);
+                cuda.raon1_lm_head_sample(
+                    &w.unembed,
+                    self.d_branch_in_h,
+                    self.d_seen_mask,
+                    &self.d_dyn_cfg[1],
+                    self.d_out_tokens,
+                    if (stoch) self.d_logits else null,
+                    self.d_lm_val,
+                    self.d_lm_idx,
+                    if (stoch) self.d_sample_cfg else null,
+                    self.d_pos,
+                    8,
+                    self.stream,
+                );
+                sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
+            }
+            sys.check_cuda(cuda.le5090_cuda_graph_launch(slot.*.?, self.stream));
+        } else {
+            self.dflash2.run_backbone(w.embed.?, d_anchor, self.d_pos, self.stream);
+            cuda.raon1_lm_head_sample(&w.unembed, self.dflash2.d_norm_h.?, null, null, self.d_out_tokens, self.d_logits, self.d_lm_val, self.d_lm_idx, null, self.d_pos, @intCast(dflash2_mod.num_drafts), self.stream);
+            self.dflash2.finish_select(self.d_logits, rw.vocab_size, d_anchor, self.d_tokens + 1, dflash2_mod.num_drafts, self.stream);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.rda_conv_snap), @ptrCast(self.rda_conv_base), conv_bytes, self.stream));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.rda_rec_snap), @ptrCast(self.rda_rec_base), rec_bytes, self.stream));
+            self.run_all_layers(8, true, false);
+            cuda.raon1_lm_head_sample(&w.unembed, self.d_branch_in_h, self.d_seen_mask, &self.d_dyn_cfg[1], self.d_out_tokens, if (stoch) self.d_logits else null, self.d_lm_val, self.d_lm_idx, if (stoch) self.d_sample_cfg else null, self.d_pos, 8, self.stream);
+        }
+    }
+
+    fn run_dflash2_commit_graphed(self: *Raon1Engine, n_acc: u32) void {
+        if (!self.dflash2.active or n_acc == 0 or n_acc > spec_max_batch) return;
+        if (self.use_graphs) {
+            const slot = &self.dflash2_commit_graphs[n_acc];
+            if (slot.* == null) {
+                sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+                sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+                self.dflash2.commit_context_ex(@intCast(n_acc), 0, self.d_pos, null, self.stream);
+                sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
+            }
+            sys.check_cuda(cuda.le5090_cuda_graph_launch(slot.*.?, self.stream));
+        } else {
+            self.dflash2.commit_context_ex(@intCast(n_acc), 0, self.d_pos, null, self.stream);
+        }
+    }
+
     pub fn prefill_and_sample(self: *Raon1Engine, prompt: []const i32) i32 {
         sys.check(prompt.len > 0 and prompt.len < self.max_seq);
         const stoch = self.upload_sample_cfg();
@@ -839,7 +940,7 @@ pub const Raon1Engine = struct {
             if (self.dflash2.active) {
                 const need_df2_tail = (off + chunk + dflash2_mod.sw_cap >= prompt.len) or (save_pos > 0 and !saved and off + chunk + dflash2_mod.sw_cap >= save_pos);
                 if (need_df2_tail) {
-                    self.dflash2.commit_context(@intCast(chunk), @intCast(off), self.stream);
+                    self.dflash2.commit_context_ex(@intCast(chunk), @intCast(off), null, self.d_w_bf16_scratch, self.stream);
                 }
             }
             if (off + chunk == prompt.len) {
@@ -932,6 +1033,8 @@ pub const Raon1Engine = struct {
         var draft_host: [spec_max_batch]i32 = undefined;
         const conv_bytes = @as(usize, rw.num_rda_layers) * self.rda_conv_stride_f32 * 4;
         const rec_bytes = @as(usize, rw.num_rda_layers) * self.rda_rec_stride_f32 * 4;
+        var df2_ema: f32 = 3.2;
+        var df2_cooldown: u32 = 0;
         const td0 = sys.monotonic_ns();
 
         while (res.tokens_generated < max_new_tokens and self.cur_pos + 1 < self.max_seq) {
@@ -939,11 +1042,69 @@ pub const Raon1Engine = struct {
             const rem_ctx: usize = self.max_seq - 1 - self.cur_pos;
             const max_k: usize = @min(spec_max_batch - 1, @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
 
-            // Hybrid Speculative Decoding: Direct SuffixLookup (min_match=5, >=3 draft tokens to beat MXFP8 B=1!) OR opt-in DFlash2
+            // Hybrid Speculative Decoding: Direct SuffixLookup OR Adaptive 1-Graph Fused 5L DFlash2+Verify (B=8)
             if (self.use_mtp and self.presence_penalty == 0.0 and max_k >= 1) {
                 var pl_k = self.lookup_idx.lookup(self.h_history, hist_len, 5, max_k, &draft_host);
                 if (pl_k < 3 and !self.dflash2.active) pl_k = 0;
-                if (pl_k == 0 and self.dflash2.active) {
+
+                const allow_df2 = self.dflash2.active and (df2_cooldown == 0);
+                // Fast path: 1-Graph Fused DFlash2 Draft + RDA Snap + Verify (B=8), ZERO intermediate stream sync!
+                if (pl_k == 0 and allow_df2 and max_k >= dflash2_mod.num_drafts) {
+                    const B: u32 = dflash2_mod.num_drafts + 1;
+                    self.h_tok_in[0] = tok;
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
+                    self.run_dflash2_fused_verify_b8(stoch);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_in), @ptrCast(self.d_tokens), B * 4, self.stream));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), B * 4, self.stream));
+                    sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+
+                    var n_acc: u32 = 0;
+                    var j: u32 = 0;
+                    while (j < dflash2_mod.num_drafts) : (j += 1) {
+                        const tp = self.h_tok_out[j];
+                        n_acc += 1;
+                        if (tp != self.h_tok_in[1 + j]) break;
+                    } else {
+                        n_acc = B;
+                    }
+                    df2_ema = 0.70 * df2_ema + 0.30 * @as(f32, @floatFromInt(n_acc));
+                    if (df2_ema < 2.25 and n_acc <= 2) df2_cooldown = 8;
+                    if (n_acc < B) {
+                        cuda.raon1_rda_replay_all18(
+                            self.d_hist_qkv, self.d_hist_decay, self.d_hist_beta, self.d_hist_delta,
+                            self.d_qw_ptrs, self.d_kw_ptrs, self.d_vw_ptrs, self.d_alog_ptrs, self.d_dt_ptrs,
+                            self.rda_conv_snap, self.rda_conv_base, self.rda_conv_stride_f32,
+                            self.rda_rec_snap, self.rda_rec_base, self.rda_rec_stride_f32,
+                            @intCast(n_acc), @intCast(spec_max_batch), self.stream,
+                        );
+                    }
+                    self.run_dflash2_commit_graphed(n_acc);
+                    cuda.qwen38_add_pos(self.d_pos, @intCast(n_acc), self.stream);
+                    self.cur_pos += n_acc;
+                    res.spec_steps += 1;
+                    res.spec_drafted += dflash2_mod.num_drafts;
+                    res.spec_accepted += n_acc - 1;
+
+                    var stop = false;
+                    var k_i: u32 = 0;
+                    while (k_i < n_acc and res.tokens_generated < max_new_tokens) : (k_i += 1) {
+                        const nt = self.h_tok_out[k_i];
+                        if (res.tokens_generated < out_buf.len) out_buf[res.tokens_generated] = nt;
+                        res.tokens_generated += 1;
+                        if (hist_len < self.h_history.len) {
+                            self.h_history[hist_len] = nt;
+                            hist_len += 1;
+                        }
+                        tok = nt;
+                        if (cb) |f| if (!f(cb_ctx.?, nt)) { stop = true; break; };
+                        if (nt == eos1 or nt == eos2) { stop = true; break; }
+                    }
+                    self.lookup_idx.index_upto(self.h_history, hist_len);
+                    if (stop) break;
+                    continue;
+                }
+
+                if (pl_k == 0 and allow_df2) {
                     const df_k: usize = @min(max_k, dflash2_mod.num_drafts);
                     self.h_tok_in[0] = tok;
                     sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
@@ -955,7 +1116,6 @@ pub const Raon1Engine = struct {
                     pl_k = df_k;
                 }
                 if (pl_k >= 1) {
-                    const P_step: u32 = self.cur_pos;
                     const B: u32 = @intCast(pl_k + 1);
                     self.h_tok_in[0] = tok;
                     @memcpy(self.h_tok_in[1..B], draft_host[0..pl_k]);
@@ -993,7 +1153,7 @@ pub const Raon1Engine = struct {
                         );
                     }
                     if (self.dflash2.active) {
-                        self.dflash2.commit_context(@intCast(n_acc), @intCast(P_step), self.stream);
+                        self.run_dflash2_commit_graphed(n_acc);
                     }
                     cuda.qwen38_add_pos(self.d_pos, @intCast(n_acc), self.stream);
                     if (self.presence_penalty != 0.0) {
@@ -1025,6 +1185,7 @@ pub const Raon1Engine = struct {
             }
 
             // Standard B=1 CUDA-graphed decode
+            if (df2_cooldown > 0) df2_cooldown -= 1;
             self.h_tok_in[0] = tok;
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
             if (self.use_graphs) {

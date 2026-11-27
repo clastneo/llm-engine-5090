@@ -53,7 +53,8 @@ constexpr int LM_HEAD_BLOCKS = 1024;
 enum class WeightKind : uint8_t {
     BF16 = 0,
     FP8  = 1,
-    NVFP4 = 2
+    NVFP4 = 2,
+    MXFP8 = 3
 };
 
 enum class KVFormat : uint8_t {

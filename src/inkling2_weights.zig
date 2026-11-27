@@ -561,6 +561,7 @@ fn linear_vram_bytes(rows: u32, cols: u32, kind: constants.WeightKind) u64 {
         .bf16 => align256(@as(u64, rows) * cols * 2),
         .fp8 => align256(@as(u64, rows) * cols) + align256(@as(u64, rows) * 4),
         .nvfp4 => align256(@as(u64, rows) * (cols / 2)) + align256(@as(u64, rows) * (cols / 16)),
+        .mxfp8 => align256(@as(u64, rows) * cols) + align256(@as(u64, rows) * (cols / 32)),
     };
 }
 

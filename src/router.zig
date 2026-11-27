@@ -345,7 +345,8 @@ fn estimate_route_vram_bytes(r: *const RouteEntry) u64 {
         const glob_b: u64 = ctx_u64 * 11 * 1024 * kv_mult;
         return w + swa_b + glob_b + 600 * 1024 * 1024;
     } else if (r.arch == .raon1) {
-        const w = raon1_weights_mod.Raon1Weights.estimate_vram_bytes(true, r.mode);
+        const is_nvfp4 = std.mem.indexOf(u8, r.model_dir, "nvfp4") != null;
+        const w = raon1_weights_mod.Raon1Weights.estimate_vram_bytes_ex(r.embed_on_host, r.mode, is_nvfp4);
         const mla_b: u64 = ctx_u64 * 7 * 576 * (if (r.kv_format == .bf16) @as(u64, 2) else @as(u64, 1));
         return w + mla_b + 650 * 1024 * 1024;
     } else {
@@ -584,7 +585,7 @@ fn ensure_slot_loaded(state: *RouterState, slots: *[max_routes]LoadedSlot, targe
             const rkv: constants.KVFormat = if (r.kv_format == .bf16) .bf16 else .fp8;
             if (!rn.tokenizer.load(r.model_dir)) {
                 slots[target_idx] = .none;
-            } else if (!rn.weights.load(r.model_dir, true, "", r.mode)) {
+            } else if (!rn.weights.load(r.model_dir, r.embed_on_host, "", r.mode)) {
                 rn.tokenizer.deinit();
                 slots[target_idx] = .none;
             } else {
@@ -1000,9 +1001,10 @@ fn handle_preset_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
                 r.embed_on_host = true;
                 r.offload_layers = 5;
             } else if (r.arch == .raon1) {
+                const is_nvfp4 = std.mem.indexOf(u8, r.model_dir, "nvfp4") != null;
                 r.mode = .fp8;
                 r.kv_format = .fp8;
-                r.ctx = 131072;
+                r.ctx = if (is_nvfp4) 131072 else 131072;
                 r.embed_on_host = true;
                 r.offload_layers = 0;
             } else {
@@ -1023,10 +1025,11 @@ fn handle_preset_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
                 r.embed_on_host = false;
                 r.offload_layers = 0;
             } else if (r.arch == .raon1) {
+                const is_nvfp4 = std.mem.indexOf(u8, r.model_dir, "nvfp4") != null;
                 r.mode = .fp8;
                 r.kv_format = .fp8;
-                r.ctx = 131072;
-                r.embed_on_host = true;
+                r.ctx = if (is_nvfp4) 262144 else 131072;
+                r.embed_on_host = !is_nvfp4;
                 r.offload_layers = 0;
             } else {
                 r.mode = .exact;
@@ -1328,6 +1331,29 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
         r.aliases[1] = "raon1";
         r.aliases[2] = "raon-1";
         r.aliases[3] = "raon";
+        r.alias_count = 4;
+        cfg.routes[cfg.route_count] = r;
+        cfg.route_count += 1;
+    }
+    if (file_exists("/opt/models/raon-1-mini-nvfp4/config.json") and cfg.route_count < max_routes) {
+        var r: RouteEntry = .{
+            .id = "raon-1-mini-nvfp4",
+            .model_dir = "/opt/models/raon-1-mini-nvfp4",
+            .arch = .raon1,
+            .mode = .fp8,
+            .kv_format = .fp8,
+            .ctx = 262144,
+            .effort = "high",
+            .temperature = 0.7,
+            .mtp_k = 7,
+            .embed_on_host = false,
+            .offload_layers = 0,
+            .ablation_enabled = false,
+        };
+        r.aliases[0] = "raon1-nvfp4-engine5090";
+        r.aliases[1] = "raon1-nvfp4";
+        r.aliases[2] = "raon-nvfp4";
+        r.aliases[3] = "raon-1-nvfp4";
         r.alias_count = 4;
         cfg.routes[cfg.route_count] = r;
         cfg.route_count += 1;
