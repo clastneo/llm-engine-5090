@@ -153,6 +153,20 @@ pub extern "c" fn qwen38_mtp_chain_token(
     step_idx: i32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn qwen38_mtp_prep_step(
+    d_pos: *const i32,
+    d_mtp_pos: *i32,
+    d_tokens: [*]const i32,
+    d_anchor: *i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn qwen38_mtp_assemble_verify(
+    d_anchor: *const i32,
+    d_drafts: [*]const i32,
+    d_tokens: [*]i32,
+    k: i32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn qwen38_gdn_replay_all48(
     hist_qkv: [*]f32,
     hist_a: [*]const f32,

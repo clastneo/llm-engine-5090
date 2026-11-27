@@ -651,15 +651,21 @@ pub const Inkling2Engine = struct {
 
         const s = self.stream;
         const kv_already_on_gpu = (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == idx);
+        // SWA ring has 2x window capacity (2048 slots for 1024 window): as long as decode advanced <= 1024 tokens
+        // beyond cp.len, all 40 SWA layers' [cp.len-1024 .. cp.len-1] slots remain 100% intact in GPU VRAM!
+        const swa_already_on_gpu = (kv_already_on_gpu and self.cur_pos >= cp.len and (self.cur_pos - cp.len) <= iw.swa_window);
+        const ds_local_already_on_gpu = (kv_already_on_gpu and self.cur_pos >= cp.len and (self.cur_pos - cp.len) <= (iw.dspark_local_ring_cap - iw.swa_window));
         sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.conv_base, @ptrCast(cp.conv_buf.ptr), cp.conv_buf.len, s));
 
-        var si: u32 = 0;
-        while (si < iw.swa_effective_count) : (si += 1) {
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_k[si], @ptrCast(cp.swa_k[si].ptr), cp.swa_k[si].len, s));
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_v[si], @ptrCast(cp.swa_v[si].ptr), cp.swa_v[si].len, s));
-            if (self.swa_ks[si]) |ks| {
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.swa_ks[si].ptr), cp.swa_ks[si].len, s));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_vs[si].?, @ptrCast(cp.swa_vs[si].ptr), cp.swa_vs[si].len, s));
+        if (!swa_already_on_gpu) {
+            var si: u32 = 0;
+            while (si < iw.swa_effective_count) : (si += 1) {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_k[si], @ptrCast(cp.swa_k[si].ptr), cp.swa_k[si].len, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_v[si], @ptrCast(cp.swa_v[si].ptr), cp.swa_v[si].len, s));
+                if (self.swa_ks[si]) |ks| {
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.swa_ks[si].ptr), cp.swa_ks[si].len, s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_vs[si].?, @ptrCast(cp.swa_vs[si].ptr), cp.swa_vs[si].len, s));
+                }
             }
         }
         if (!kv_already_on_gpu) {
@@ -676,7 +682,11 @@ pub const Inkling2Engine = struct {
         if (self.has_dspark) {
             var dl: u32 = 0;
             while (dl < iw.mtp_layer_count) : (dl += 1) {
-                if (kv_already_on_gpu and !iw.is_dspark_local_layer(dl)) continue;
+                if (iw.is_dspark_local_layer(dl)) {
+                    if (ds_local_already_on_gpu) continue;
+                } else if (kv_already_on_gpu) {
+                    continue;
+                }
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_k[dl].?, @ptrCast(cp.ds_k[dl].ptr), cp.ds_k[dl].len, s));
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_v[dl].?, @ptrCast(cp.ds_v[dl].ptr), cp.ds_v[dl].len, s));
                 if (self.ds_ks[dl]) |ks| {
@@ -832,21 +842,34 @@ pub const Inkling2Engine = struct {
         }
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.conv_buf.ptr), self.conv_base, cp.conv_buf.len, s));
 
+        const swa_delta_ok = (is_extend and (len_u32 - old_len_u32) < iw.swa_ring_cap);
+        const swa_d_per_tok: usize = @intCast(kv_data_bytes(1, self.swa_kv_format));
+        const swa_s_per_tok: usize = @intCast(kv_scale_bytes(1, self.swa_kv_format));
         var si: u32 = 0;
         while (si < iw.swa_effective_count) : (si += 1) {
             if (!is_extend) {
                 cp.swa_k[si] = sys.alloc_uninit(u8, @intCast(swa_d));
                 cp.swa_v[si] = sys.alloc_uninit(u8, @intCast(swa_d));
             }
-            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_k[si].ptr), self.swa_k[si], @intCast(swa_d), s));
-            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_v[si].ptr), self.swa_v[si], @intCast(swa_d), s));
+            if (swa_delta_ok) {
+                copy_ring_delta_d2h(cp.swa_k[si].ptr, self.swa_k[si], old_len_u32, len_u32, iw.swa_ring_cap, swa_d_per_tok, s);
+                copy_ring_delta_d2h(cp.swa_v[si].ptr, self.swa_v[si], old_len_u32, len_u32, iw.swa_ring_cap, swa_d_per_tok, s);
+            } else {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_k[si].ptr), self.swa_k[si], @intCast(swa_d), s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_v[si].ptr), self.swa_v[si], @intCast(swa_d), s));
+            }
             if (swa_s > 0) {
                 if (!is_extend) {
                     cp.swa_ks[si] = sys.alloc_uninit(u8, @intCast(swa_s));
                     cp.swa_vs[si] = sys.alloc_uninit(u8, @intCast(swa_s));
                 }
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_ks[si].ptr), self.swa_ks[si].?, @intCast(swa_s), s));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_vs[si].ptr), self.swa_vs[si].?, @intCast(swa_s), s));
+                if (swa_delta_ok) {
+                    copy_ring_delta_d2h(cp.swa_ks[si].ptr, self.swa_ks[si].?, old_len_u32, len_u32, iw.swa_ring_cap, swa_s_per_tok, s);
+                    copy_ring_delta_d2h(cp.swa_vs[si].ptr, self.swa_vs[si].?, old_len_u32, len_u32, iw.swa_ring_cap, swa_s_per_tok, s);
+                } else {
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_ks[si].ptr), self.swa_ks[si].?, @intCast(swa_s), s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_vs[si].ptr), self.swa_vs[si].?, @intCast(swa_s), s));
+                }
             }
         }
 
@@ -882,6 +905,8 @@ pub const Inkling2Engine = struct {
 
         if (self.has_dspark) {
             const ds_loc_d = kv_data_bytes(iw.dspark_local_ring_cap, .bf16);
+            const ds_loc_per_tok: usize = @intCast(kv_data_bytes(1, .bf16));
+            const ds_loc_delta_ok = (is_extend and (len_u32 - old_len_u32) < iw.dspark_local_ring_cap);
             var dl: u32 = 0;
             while (dl < iw.mtp_layer_count) : (dl += 1) {
                 if (iw.is_dspark_local_layer(dl)) {
@@ -889,8 +914,13 @@ pub const Inkling2Engine = struct {
                         cp.ds_k[dl] = sys.alloc_uninit(u8, @intCast(ds_loc_d));
                         cp.ds_v[dl] = sys.alloc_uninit(u8, @intCast(ds_loc_d));
                     }
-                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(ds_loc_d), s));
-                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(ds_loc_d), s));
+                    if (ds_loc_delta_ok) {
+                        copy_ring_delta_d2h(cp.ds_k[dl].ptr, self.ds_k[dl].?, old_len_u32, len_u32, iw.dspark_local_ring_cap, ds_loc_per_tok, s);
+                        copy_ring_delta_d2h(cp.ds_v[dl].ptr, self.ds_v[dl].?, old_len_u32, len_u32, iw.dspark_local_ring_cap, ds_loc_per_tok, s);
+                    } else {
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(ds_loc_d), s));
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(ds_loc_d), s));
+                    }
                 } else {
                     if (is_extend) {
                         cp.ds_k[dl] = sys.realloc_uninit(u8, cp.ds_k[dl], gd_u);
@@ -1740,6 +1770,28 @@ fn effective_to_physical(eff: u32) u32 {
 
 inline fn align256(bytes: u64) u64 {
     return (bytes + 255) & ~@as(u64, 255);
+}
+
+fn copy_ring_delta_d2h(
+    host_dst: [*]u8,
+    dev_src_raw: *const anyopaque,
+    old_pos: u32,
+    new_pos: u32,
+    ring_cap: u32,
+    bytes_per_tok: usize,
+    stream: ?*anyopaque,
+) void {
+    const dev_src: [*]const u8 = @ptrCast(dev_src_raw);
+    const count: u32 = new_pos - old_pos;
+    if (count == 0) return;
+    const start_slot: u32 = old_pos % ring_cap;
+    const first_n: u32 = @min(count, ring_cap - start_slot);
+    const off0: usize = @as(usize, start_slot) * bytes_per_tok;
+    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(host_dst + off0), @ptrCast(dev_src + off0), @as(usize, first_n) * bytes_per_tok, stream));
+    if (count > first_n) {
+        const rem_n: u32 = count - first_n;
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(host_dst), @ptrCast(dev_src), @as(usize, rem_n) * bytes_per_tok, stream));
+    }
 }
 
 fn kv_data_bytes(cap: u32, fmt: constants.KVFormat) u64 {

@@ -148,6 +148,8 @@ pub const Qwen38Engine = struct {
     verify_graphs_greedy: [spec_max_batch + 1]?*anyopaque = @splat(null),
     verify_graphs_stoch: [spec_max_batch + 1]?*anyopaque = @splat(null),
     mtp_draft_graphs: [spec_max_batch]?*anyopaque = @splat(null),
+    mtp_step_graphs_greedy: [spec_max_batch]?*anyopaque = @splat(null),
+    mtp_step_graphs_stoch: [spec_max_batch]?*anyopaque = @splat(null),
     mtp_refresh_graphs: [spec_max_batch]?*anyopaque = @splat(null),
     gdn_rollback_graphs: [spec_max_batch + 1]?*anyopaque = @splat(null),
 
@@ -430,6 +432,12 @@ pub const Qwen38Engine = struct {
             if (gp.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); gp.* = null; }
         }
         for (&self.mtp_draft_graphs) |*gp| {
+            if (gp.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); gp.* = null; }
+        }
+        for (&self.mtp_step_graphs_greedy) |*gp| {
+            if (gp.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); gp.* = null; }
+        }
+        for (&self.mtp_step_graphs_stoch) |*gp| {
             if (gp.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); gp.* = null; }
         }
         for (&self.mtp_refresh_graphs) |*gp| {
@@ -1000,6 +1008,45 @@ pub const Qwen38Engine = struct {
         }
     }
 
+    fn run_mtp_step_graphed(self: *Qwen38Engine, k: usize, is_stoch: bool) void {
+        const B: usize = k + 1;
+        const d_anchor: *i32 = @ptrCast(self.d_draft_tokens + (spec_max_batch - 1));
+        if (self.use_graphs and k >= 1 and k < spec_max_batch - 1) {
+            const table = if (is_stoch) &self.mtp_step_graphs_stoch else &self.mtp_step_graphs_greedy;
+            if (table[k] == null) {
+                const saved_pos = self.mtp_pos;
+                sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+                cuda.qwen38_mtp_prep_step(self.d_pos, self.d_mtp_pos, self.d_tokens, d_anchor, self.stream);
+                var j: usize = 0;
+                while (j < k) : (j += 1) {
+                    const hin: [*]const f32 = if (j == 0) self.d_mtp_prev_h.? else self.d_mtp_cur_h.?;
+                    self.run_mtp_forward(hin, self.d_mtp_cur_h, 1, true);
+                    cuda.qwen38_mtp_chain_token(self.d_out_tokens, self.d_tokens, self.d_draft_tokens, @intCast(j), self.stream);
+                }
+                cuda.qwen38_mtp_assemble_verify(d_anchor, self.d_draft_tokens, self.d_tokens, @intCast(k), self.stream);
+                self.snapshot_gdn();
+                self.forward_batch(@intCast(B), true, false, false, false, true, true, true);
+                var exec: ?*anyopaque = null;
+                sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, &exec));
+                table[k] = exec;
+                self.mtp_pos = saved_pos;
+            }
+            sys.check_cuda(cuda.le5090_cuda_graph_launch(table[k].?, self.stream));
+            self.mtp_pos += @intCast(k);
+        } else {
+            cuda.qwen38_mtp_prep_step(self.d_pos, self.d_mtp_pos, self.d_tokens, d_anchor, self.stream);
+            var j: usize = 0;
+            while (j < k) : (j += 1) {
+                const hin: [*]const f32 = if (j == 0) self.d_mtp_prev_h.? else self.d_mtp_cur_h.?;
+                self.run_mtp_forward(hin, self.d_mtp_cur_h, 1, true);
+                cuda.qwen38_mtp_chain_token(self.d_out_tokens, self.d_tokens, self.d_draft_tokens, @intCast(j), self.stream);
+            }
+            cuda.qwen38_mtp_assemble_verify(d_anchor, self.d_draft_tokens, self.d_tokens, @intCast(k), self.stream);
+            self.snapshot_gdn();
+            self.forward_batch(@intCast(B), true, false, false, false, true, true, true);
+        }
+    }
+
     fn run_mtp_draft_k_graphed(self: *Qwen38Engine, k: usize) void {
         if (self.use_graphs and k >= 1 and k < spec_max_batch) {
             const slot = &self.mtp_draft_graphs[k];
@@ -1418,17 +1465,11 @@ pub const Qwen38Engine = struct {
                 k = @min(max_k, cur_k);
                 const B: usize = k + 1;
                 self.mtp_pos = P - 1;
-                cuda.qwen38_set_pos(self.d_mtp_pos, @intCast(P - 1), self.stream);
                 self.h_tok_in[0] = cur_tok;
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
 
-                // All k MTP drafts run inside 1 CUDA Graph with zero host sync!
-                self.run_mtp_draft_k_graphed(k);
-
-                // Assemble [cur_tok, draft[0..k]] on GPU and launch batched Verify immediately (STILL zero host sync!)
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(@ptrCast(self.d_tokens + 1), @ptrCast(self.d_draft_tokens), k * 4, self.stream));
-                self.run_verify_batched(B, is_stoch);
+                // Fused 1-Graph MTP Draft (k steps) + Token Assembly + GDN Snapshot + Main Verify (ZERO inter-graph host overhead!)
+                self.run_mtp_step_graphed(k, is_stoch);
 
                 // ONE single stream sync reads both draft[0..k] and verified out[0..k+1]!
                 sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_draft_out), @ptrCast(self.d_draft_tokens), k * 4, self.stream));

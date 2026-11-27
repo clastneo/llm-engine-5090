@@ -607,6 +607,110 @@ q38_full_attn_decode_stage2_kernel(
 
 // ============================================================================
 // 8. Full Gated Attention Prefill (Grid: dim3(24, B), Block: 256 = 8 warps split K)
+// GQA=3 Half-Group x Q-Tile=8 Tiled Flash-Attention Prefill (24x less KV HBM & Q4 dequant vs 1-query kernel!)
+// Grid: dim3(NUM_KV_HEADS * 2 = 8, ceil(B / 8)), Block: 256 (8 warps = 1 query token/warp, 3 GQA heads/warp)
+template <int KV_FMT>
+__global__ void __launch_bounds__(256)
+q38_full_attn_prefill_tiled_kernel(
+    const float* __restrict__ q_in,  // [B, 24, 256]
+    const float* __restrict__ qg,    // [B, 12288]
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale,
+    const __half* __restrict__ v_scale,
+    __half* __restrict__ out_h,      // [B, 6144]
+    const int32_t* __restrict__ d_pos,
+    int B) {
+    int hg = blockIdx.x;   // 0..7 (each KV head split into 2 half-groups of 3 GQA heads)
+    int kvh = hg >> 1;     // 0..3
+    int h0  = hg * 3;      // starting Q head (0,3,6,9,12,15,18,21)
+    int b0  = blockIdx.y * 8;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;   // 0..7 -> query index within tile
+    int lane = tid & 31;
+
+    int b = b0 + warp;
+    bool valid_q = (b < B);
+    int base_pos = *d_pos;
+    int seq_len = base_pos + b + 1;
+    int max_seq_len = base_pos + min(B - 1, b0 + 7) + 1;
+
+    float qr[3][8];
+    float acc[3][8];
+    float m[3], l[3];
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+        m[q] = -1e30f;
+        l[q] = 0.0f;
+        const float* qp = valid_q ? (q_in + ((size_t)b * NUM_HEADS + (h0 + q)) * HEAD_DIM) : nullptr;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            qr[q][g] = valid_q ? (qp[g * 32 + lane] * INV_SQRT_HEAD_DIM) : 0.0f;
+            acc[q][g] = 0.0f;
+        }
+    }
+
+    __shared__ float sm_k[8][HEAD_DIM];
+    __shared__ float sm_v[8][HEAD_DIM];
+
+    for (int t0 = 0; t0 < max_seq_len; t0 += 8) {
+        int t_load = t0 + warp;
+        if (t_load < max_seq_len) {
+            float kv[8], vv[8];
+            load_kv_head_8<KV_FMT>(k_cache, k_scale, t_load, kvh, lane, kv);
+            load_kv_head_8<KV_FMT>(v_cache, v_scale, t_load, kvh, lane, vv);
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                sm_k[warp][g * 32 + lane] = kv[g];
+                sm_v[warp][g * 32 + lane] = vv[g];
+            }
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            int n_kv = min(8, seq_len - t0);
+            for (int j = 0; j < n_kv; ++j) {
+                float kv[8], vv[8];
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    kv[g] = sm_k[j][g * 32 + lane];
+                    vv[g] = sm_v[j][g * 32 + lane];
+                }
+                #pragma unroll
+                for (int q = 0; q < 3; ++q) {
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) dot = fmaf(qr[q][g], kv[g], dot);
+                    dot = warp_sum(dot);
+                    float mn = fmaxf(m[q], dot);
+                    float al = expf(m[q] - mn);
+                    float p = expf(dot - mn);
+                    l[q] = l[q] * al + p;
+                    m[q] = mn;
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) acc[q][g] = fmaf(p, vv[g], acc[q][g] * al);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!valid_q) return;
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+        int qh = h0 + q;
+        float inv_l = (l[q] > 0.0f) ? (1.0f / l[q]) : 0.0f;
+        const float* gp = qg + (size_t)b * QG_DIM + qh * (HEAD_DIM * 2) + HEAD_DIM;
+        __half* op = out_h + (size_t)b * Q_DIM + qh * HEAD_DIM;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int d = g * 32 + lane;
+            float o = acc[q][g] * inv_l;
+            op[d] = __float2half(o * sigmoid_f32(gp[d]));
+        }
+    }
+}
+
 // ============================================================================
 template <int KV_FMT>
 __global__ void __launch_bounds__(256)
@@ -1639,7 +1743,8 @@ q38_gdn_replay_rec_all48_kernel(
     for (int i = 0; i < 32; ++i) S_dst[i * GDN_HEAD_DIM] = s_col[i];
 }
 
-// Small BF16 GEMV on FP16 input (used for in_proj_a, in_proj_b [48, 5120])
+// Vectorized Tiled BF16 GEMM on FP16 input (used for in_proj_a, in_proj_b [48, 5120])
+// Loads 8 BF16 weights once via uint4 and reuses across up to 8 tokens (8x less weight HBM on prefill!)
 __global__ void __launch_bounds__(128)
 q38_bf16_linear_h_kernel(
     const __nv_bfloat16* __restrict__ w,
@@ -1649,21 +1754,50 @@ q38_bf16_linear_h_kernel(
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp;
-    int b = blockIdx.y;
-    if (row >= N || b >= B) return;
-    const __nv_bfloat16* wr = w + (size_t)row * K;
-    const __half* xb = x_h + (size_t)b * K;
-    float acc = 0.0f;
-    for (int k = lane * 4; k < K; k += 128) {
-        float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(xb + k));
-        float2 x1 = __half22float2(*reinterpret_cast<const __half2*>(xb + k + 2));
-        acc = fmaf(__bfloat162float(wr[k + 0]), x0.x, acc);
-        acc = fmaf(__bfloat162float(wr[k + 1]), x0.y, acc);
-        acc = fmaf(__bfloat162float(wr[k + 2]), x1.x, acc);
-        acc = fmaf(__bfloat162float(wr[k + 3]), x1.y, acc);
+    int b0 = blockIdx.y * 8;
+    if (row >= N || b0 >= B) return;
+    int n_tok = min(8, B - b0);
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * K);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int k_vec = K >> 3;
+    for (int blk = lane; blk < k_vec; blk += 32) {
+        uint4 w8 = __ldg(wr + blk);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
+        float2 w0 = __bfloat1622float2(wb[0]), w1 = __bfloat1622float2(wb[1]);
+        float2 w2 = __bfloat1622float2(wb[2]), w3 = __bfloat1622float2(wb[3]);
+        int koff = blk << 3;
+        for (int t = 0; t < n_tok; ++t) {
+            uint4 x8 = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)(b0 + t) * K + koff));
+            const __half2* xb = reinterpret_cast<const __half2*>(&x8);
+            float2 x0 = __half22float2(xb[0]), x1 = __half22float2(xb[1]);
+            float2 x2 = __half22float2(xb[2]), x3 = __half22float2(xb[3]);
+            acc[t] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
+                     fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, acc[t]))))))));
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) y[(size_t)b * N + row] = acc;
+    for (int t = 0; t < n_tok; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) y[(size_t)(b0 + t) * N + row] = v;
+    }
+}
+
+__global__ void q38_mtp_prep_step_kernel(
+    const int32_t* __restrict__ d_pos,
+    int32_t* __restrict__ d_mtp_pos,
+    const int32_t* __restrict__ d_tokens,
+    int32_t* __restrict__ d_anchor) {
+    *d_mtp_pos = (*d_pos) - 1;
+    *d_anchor = d_tokens[0];
+}
+
+__global__ void q38_mtp_assemble_verify_kernel(
+    const int32_t* __restrict__ d_anchor,
+    const int32_t* __restrict__ d_drafts,
+    int32_t* __restrict__ d_tokens,
+    int32_t k) {
+    int tid = threadIdx.x;
+    if (tid == 0) d_tokens[0] = *d_anchor;
+    if (tid < k) d_tokens[1 + tid] = d_drafts[tid];
 }
 
 } // namespace
@@ -1676,9 +1810,19 @@ extern "C" {
 
 void qwen38_bf16_linear_h(
     const void* w, const void* x_h, float* y, int32_t N, int32_t K, int32_t B, void* stream) {
-    dim3 grid((N + 3) / 4, B);
+    dim3 grid((N + 3) / 4, (B + 7) / 8);
     llm5090::q38_bf16_linear_h_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(w), static_cast<const __half*>(x_h), y, N, K, B);
+}
+
+void qwen38_mtp_prep_step(
+    const int32_t* d_pos, int32_t* d_mtp_pos, const int32_t* d_tokens, int32_t* d_anchor, void* stream) {
+    llm5090::q38_mtp_prep_step_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(d_pos, d_mtp_pos, d_tokens, d_anchor);
+}
+
+void qwen38_mtp_assemble_verify(
+    const int32_t* d_anchor, const int32_t* d_drafts, int32_t* d_tokens, int32_t k, void* stream) {
+    llm5090::q38_mtp_assemble_verify_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(d_anchor, d_drafts, d_tokens, k);
 }
 
 void qwen38_fill_f32(float* dst, float val, int32_t n) {
@@ -1830,19 +1974,19 @@ void qwen38_full_attn_prefill(
     int32_t kv_fmt, void* out_h,
     int32_t B, const int32_t* d_pos, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    dim3 grid(llm5090::NUM_HEADS, B);
+    dim3 grid(llm5090::NUM_KV_HEADS * 2, (B + 7) / 8);
     if (kv_fmt == 1) {
-        llm5090::q38_full_attn_prefill_kernel<1><<<grid, 256, 0, s>>>(
+        llm5090::q38_full_attn_prefill_tiled_kernel<1><<<grid, 256, 0, s>>>(
             q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
-            static_cast<__half*>(out_h), d_pos);
+            static_cast<__half*>(out_h), d_pos, B);
     } else if (kv_fmt == 2) {
-        llm5090::q38_full_attn_prefill_kernel<2><<<grid, 256, 0, s>>>(
+        llm5090::q38_full_attn_prefill_tiled_kernel<2><<<grid, 256, 0, s>>>(
             q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
-            static_cast<__half*>(out_h), d_pos);
+            static_cast<__half*>(out_h), d_pos, B);
     } else {
-        llm5090::q38_full_attn_prefill_kernel<0><<<grid, 256, 0, s>>>(
+        llm5090::q38_full_attn_prefill_tiled_kernel<0><<<grid, 256, 0, s>>>(
             q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
-            static_cast<__half*>(out_h), d_pos);
+            static_cast<__half*>(out_h), d_pos, B);
     }
 }
 

@@ -2264,6 +2264,124 @@ attn_global_reduce_kernel(
     pdl_trigger();
 }
 
+// GQA=3 x Q-Tile=8 Tiled Flash Prefill Attention (both SWA and Global):
+// Grid = (NUM_KV_HEADS=8, ceil(B/8)), Block = 256 (8 warps = 1 query token/warp, each warp holds all 3 GQA Q-heads!)
+// Cooperatively loads KV_TILE=8 KV pairs into __shared__ once -> 24x LESS HBM KV traffic vs scalar 1-query kernel!
+template <bool IS_SWA>
+__global__ void __launch_bounds__(256)
+attn_prefill_tiled_kernel(
+    const float* __restrict__ q_in,       // [B, 24, 128]
+    const float* __restrict__ gate_in,    // [B, 24, 128]
+    const float* __restrict__ rel_bias,   // [B, 24, 1024]
+    const float* __restrict__ sink_in,    // [B, 24]
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    int kv_fmt,
+    __half* __restrict__ out_h,           // [B, 3072]
+    const int32_t* __restrict__ d_pos,
+    int B) {
+    int kvh = blockIdx.x;  // 0..7
+    int b0  = blockIdx.y * 8;
+    int tid = threadIdx.x; // 0..255
+    int warp = tid >> 5;   // 0..7 -> query offset within tile
+    int lane = tid & 31;   // 0..31 -> d4 = lane * 4
+    int d4 = lane * 4;
+
+    int b = b0 + warp;
+    bool valid_q = (b < B);
+    int base_pos = *d_pos;
+    int qpos = base_pos + b;
+    int start_t = (IS_SWA && qpos >= SWA_WIN) ? (qpos - SWA_WIN + 1) : 0;
+    int end_t = qpos + 1;
+
+    int min_qpos = base_pos + b0;
+    int max_qpos = base_pos + min(B - 1, b0 + 7);
+    int tile_start_t = (IS_SWA && min_qpos >= SWA_WIN) ? (min_qpos - SWA_WIN + 1) : 0;
+    int tile_end_t = max_qpos + 1;
+
+    float4 qv[GQA];
+    const float* rb[GQA];
+    float m[GQA], l[GQA];
+    float4 acc[GQA];
+    #pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+        int h = kvh * GQA + g;
+        if (valid_q) {
+            qv[g] = *reinterpret_cast<const float4*>(q_in + ((size_t)b * NUM_HEADS + h) * HD + d4);
+            rb[g] = rel_bias + ((size_t)b * NUM_HEADS + h) * REL_EXTENT;
+        } else {
+            qv[g] = make_float4(0.f, 0.f, 0.f, 0.f);
+            rb[g] = nullptr;
+        }
+        m[g] = -1e30f;
+        l[g] = 0.0f;
+        acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+
+    __shared__ float4 sm_k[8][32]; // 8 KV tokens x 128 floats (4 KB)
+    __shared__ float4 sm_v[8][32]; // 8 KV tokens x 128 floats (4 KB)
+
+    for (int t0 = tile_start_t; t0 < tile_end_t; t0 += 8) {
+        int t_load = t0 + warp;
+        if (t_load < tile_end_t) {
+            int slot = IS_SWA ? (t_load & (SWA_RING_CAP - 1)) : t_load;
+            sm_k[warp][lane] = load_kv_f4(k_cache, k_scale, kv_fmt, slot, kvh, d4);
+            sm_v[warp][lane] = load_kv_f4(v_cache, v_scale, kv_fmt, slot, kvh, d4);
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            int n_kv = min(8, tile_end_t - t0);
+            for (int j = 0; j < n_kv; ++j) {
+                int t = t0 + j;
+                if (t < start_t || t >= end_t) continue;
+                float4 kv = sm_k[j][lane];
+                float4 vv = sm_v[j][lane];
+                int dist = qpos - t;
+                #pragma unroll
+                for (int g = 0; g < GQA; ++g) {
+                    float dot = fmaf(qv[g].x, kv.x, fmaf(qv[g].y, kv.y, fmaf(qv[g].z, kv.z, qv[g].w * kv.w)));
+                    float bias = (IS_SWA || dist < REL_EXTENT) ? rb[g][dist] : 0.0f;
+                    float score = warp_sum(dot) * INV_SQRT_HD + bias;
+                    float mn = fmaxf(m[g], score);
+                    float al = expf(m[g] - mn);
+                    float p = expf(score - mn);
+                    acc[g].x = fmaf(acc[g].x, al, p * vv.x);
+                    acc[g].y = fmaf(acc[g].y, al, p * vv.y);
+                    acc[g].z = fmaf(acc[g].z, al, p * vv.z);
+                    acc[g].w = fmaf(acc[g].w, al, p * vv.w);
+                    l[g] = l[g] * al + p;
+                    m[g] = mn;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!valid_q) return;
+    #pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+        int h = kvh * GQA + g;
+        float sink_logit = sink_in[(size_t)b * NUM_HEADS + h];
+        float gm = fmaxf(sink_logit, m[g]);
+        float sc_o = (l[g] > 0.0f) ? expf(m[g] - gm) : 0.0f;
+        float gl = expf(sink_logit - gm) + l[g] * sc_o;
+        float inv_l = sc_o / gl;
+        const float* gh = gate_in + ((size_t)b * NUM_HEADS + h) * HD;
+        float4 gv = *reinterpret_cast<const float4*>(gh + d4);
+        float4 res = make_float4(
+            acc[g].x * inv_l / (1.0f + expf(-gv.x)),
+            acc[g].y * inv_l / (1.0f + expf(-gv.y)),
+            acc[g].z * inv_l / (1.0f + expf(-gv.z)),
+            acc[g].w * inv_l / (1.0f + expf(-gv.w)));
+        __half* oh = out_h + ((size_t)b * NUM_HEADS + h) * HD + d4;
+        *reinterpret_cast<__half2*>(oh) = __floats2half2_rn(res.x, res.y);
+        *reinterpret_cast<__half2*>(oh + 2) = __floats2half2_rn(res.z, res.w);
+    }
+}
+
 // Prefill Attention (both SWA and Global): grid = (NUM_HEADS, B), 128 threads
 __global__ void __launch_bounds__(128)
 attn_prefill_kernel(
@@ -4463,8 +4581,8 @@ void ink2_attn_forward(
             llm5090::launch_pdl(ink2::attn_swa_reduce_kernel, dim3(ink2::NUM_HEADS, B), 128, s,
                 split_buf, gate, sink, oh);
         } else {
-            ink2::attn_swa_decode_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
-                q, gate, rel_bias, sink, k_cache, v_cache, k_scale, v_scale, kv_fmt, oh, d_pos);
+            ink2::attn_prefill_tiled_kernel<true><<<dim3(ink2::NUM_KV_HEADS, (B + 7) / 8), 256, 0, s>>>(
+                q, gate, rel_bias, sink, k_cache, v_cache, k_scale, v_scale, kv_fmt, oh, d_pos, B);
         }
     } else if (B <= 8) {
         llm5090::launch_pdl(ink2::attn_global_splitk_kernel, dim3(ink2::SPLIT_K, ink2::NUM_KV_HEADS, B), 128, s,
@@ -4472,8 +4590,8 @@ void ink2_attn_forward(
         llm5090::launch_pdl(ink2::attn_global_reduce_kernel, dim3(ink2::NUM_HEADS, B), 128, s,
             split_buf, gate, sink, oh);
     } else {
-        ink2::attn_prefill_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
-            q, gate, rel_bias, sink, k_cache, v_cache, k_scale, v_scale, kv_fmt, 0, oh, d_pos);
+        ink2::attn_prefill_tiled_kernel<false><<<dim3(ink2::NUM_KV_HEADS, (B + 7) / 8), 256, 0, s>>>(
+            q, gate, rel_bias, sink, k_cache, v_cache, k_scale, v_scale, kv_fmt, oh, d_pos, B);
     }
 }
 
