@@ -12,7 +12,7 @@
 | :--- | :--- | ---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | **`raon-1-mini-nvfp4`** *(Flagship Fast)* | 25L 128E Top-6 MoE · **NVFP4 + 5L DFlash2** | **256K** (`FP8`/`BF16` KV) | `20.5 / 31.8 GiB` (**`11.4 GiB` free**, W15) | `high` (`α=0.05`) | **320.7 t/s** *(309.3 E2E, W12)* | **584.2 t/s** *(W15 · +11.3% vs W12 `524.8`)* | **319.8 t/s** *(W15 · Think · +11.6% vs W12 `286.7`)* | `1,638 ms` *(5,897 tok · `3,601 tok/s`, W13)* | **`38.8 ms`** *(5,896 cached, W15)* | **2/2** (`9073`/`9098`) |
 | **`inkling-2-mini`** *(Flagship Coding/Vision)* | 24P→48E Looped 128E Top-8 MoE · **NVFP4 + MXFP8 + FP8 TC + DSpark** | **512K** (`Q4` Glob / `BF16` SWA) | `23.4 / 31.8 GiB` (`8.4 GiB` free) | `high` (`0.9`) | **~310 t/s** *(DSpark + Lookup)* | **462.0 t/s** *(443.1 E2E)* | **~295 t/s** *(Exact Rejection)* | `1,493 ms` *(4K equiv · W13 cublasLt FP8, ~1.4× faster)* | **`160.6 ms`** *(12-slot Swarm)* | **2/2** |
-| **`qwen3.8-27b`** *(Dense Multimodal/Video)* | 64L (48 GDN + 16 Full Attn) · **NVFP4 + FP8 + 5L DFlash2** *(+ GPU `d_mask_embed`, W16)* | **256K** (`Q4`/`FP8`/`BF16` KV) | `21.9 / 31.8 GiB` (`9.9 GiB` free) | `medium` | **~155–198 t/s** *(MTP/DF2)* | **328.1 t/s** *(E2E, W11/12)* | **~198 t/s** | `1,031 ms` *(4K equiv · W13 cublasLt FP4, **2.02×** vs W12)* | **`242.0–290.2 ms`** *(8-slot LRU interleaved, W16)* | **2/2** |
+| **`qwen3.8-27b`** *(Dense Multimodal/Video)* | 64L (48 GDN + 16 Full Attn) · **NVFP4 + FP8 + 5L DFlash2** *(+ GPU `d_mask_embed`, W16)* | **256K** (`Q4`/`FP8`/`BF16` KV) | `21.9 / 31.8 GiB` (`9.9 GiB` free) | `medium` | **173.1 t/s** *(HTTP DF2, W16 · +11.7%)* | **391.8 t/s** *(HTTP DF2, W16 · +19.5%)* | **~198 t/s** | `1,031 ms` *(4K equiv · W13 cublasLt FP4, **2.02×** vs W12)* | **`242.0–290.2 ms`** *(8-slot LRU interleaved, W16)* | **2/2** |
 | **`raon-1-mini`** *(Reference MXFP8)* | 25L 128E Top-6 MoE · **MXFP8** (Host Embed) | **128K** (`FP8` KV) | `30.5 / 31.8 GiB` (`1.3 GiB` free) | `medium` (`α=0.10`) | `188.0 t/s` | `245.0 t/s` | `167.0 t/s` | `~2,100 ms` | 8-slot Host Cache | **2/2** |
 
 ---
@@ -101,7 +101,7 @@ Interleaved multi-session `Session A ↔ Session B` on `Qwen3.8-27B` (`0` extra 
 | Session A (after Session B) | **PASS** | **`4,040`** | **`242.0 ms`** | **`9098` PASS** |
 | Session B (after Session A) | **PASS** | **`5,086`** | **`290.2 ms`** | **`4199` PASS** |
 
-M4-B additionally adds a **GPU-resident `d_mask_embed` (`10 KB`)** for the DFlash2 draft noise embedding across all three DFlash2 models: the 7 mask-token noise rows are read from L2/VRAM instead of repeated PCIe host-pinned `mask_token_id` reads on every draft step (most impactful on `Qwen3.8-27B` with `embed_on_host=true`; `5 KB` Raon-1, `4.6 KB` Inkling-2 spec).
+M4-B (`b8f2e62`) additionally adds a **GPU-resident `d_mask_embed` (`10 KB`)** for the DFlash2 draft noise embedding across all DFlash2 models: the 7 mask-token noise rows are read from L2/VRAM instead of repeated PCIe host-pinned `mask_token_id` reads on every draft step (most impactful on `Qwen3.8-27B` with `embed_on_host=true`; `5 KB` Raon-1). Live RTX 5090 HTTP verification on `Qwen3.8-27B`: **Code Refactor `391.8 t/s`** (`+19.5%` vs Wave 12 `328.1 t/s`) and **Natural `173.1 t/s`** (`+11.7%` vs `155 t/s`).
 
 ---
 
@@ -182,7 +182,7 @@ Every major optimization committed to `main`, with its exact engineering mechani
 | :--- | :--- | :--- |
 | **Wave 13 (M3)** `c7d9bc1` | CUDA 13.3 Native `cublasLt` FP4 (`1,278 TFLOPS`) / FP8 (`589 TFLOPS`) Prefill GEMM | Qwen3.8 4K prefill **`2.02×` faster** (`2,083 → 1,031 ms`) |
 | **Wave 15 (M2-A)** `9b21cba` | Raon-1 NVFP4 `B=1` Fused Shared+Routed MoE + `B=2..8` Grouped `w2` (M2-B draft NVFP4 `lm_head` reverted) | Code **+11.3%** (`524.8 → 584.2 t/s`), Stoch **+11.6%** |
-| **Wave 16 (M4)** `d29b7b9` | Qwen3.8 8-Slot Host-RAM LRU Prefix Cache + GPU `d_mask_embed` | Interleaved Turn-2 **`242.0 ms`** (`<250 ms` target hit), `0` extra VRAM |
+| **Wave 16 (M4)** `d29b7b9` / `b8f2e62` | Qwen3.8 8-Slot Host-RAM LRU Prefix Cache + GPU `d_mask_embed` | Interleaved Turn-2 **`242.0 ms`** (`0` extra VRAM) · Qwen3.8 Code **`391.8 t/s` (+19.5%)** / Natural **`173.1 t/s` (+11.7%)** |
 | **Wave 18-3 (M1)** `57e7e72` | Weight-Keep Fast KV/Ctx Profile Re-Init | `@quant-ctx` switch **`18.9 s → 163–238 ms`** (Inkling-2) / **`25.4 s → 1.15–1.38 s`** (Raon-1) |
 | **Parity** `57e7e72`/`dc1f9cf` | 3-Model Official Chat Template Parity | **`3/3`** multi-turn recall PASS |
 
