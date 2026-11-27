@@ -1869,6 +1869,8 @@ attn_swa_splitk_kernel(
     int warp = tid >> 5;
     int d4 = lane * 4;
 
+    pdl_wait();
+
     int qpos = *d_pos + b;
     int start_t = (qpos >= SWA_WIN) ? (qpos - SWA_WIN + 1) : 0;
     int end_t = qpos + 1;
@@ -1884,6 +1886,7 @@ attn_swa_splitk_kernel(
             out_sp[HD] = -1e30f;
             out_sp[HD + 1] = 0.0f;
         }
+        pdl_trigger();
         return;
     }
 
@@ -1952,6 +1955,7 @@ attn_swa_splitk_kernel(
         }
         __syncthreads();
     }
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128)
@@ -1963,6 +1967,8 @@ attn_swa_reduce_kernel(
     int h = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x; // 0..127
+
+    pdl_wait();
 
     const float* base = split_buf + ((size_t)b * NUM_HEADS + h) * SWA_SPLIT_K * (HD + 4);
     __shared__ float sm_m[SWA_SPLIT_K], sm_l[SWA_SPLIT_K], s_gl;
@@ -2002,6 +2008,7 @@ attn_swa_reduce_kernel(
     float g = gate_in[((size_t)b * NUM_HEADS + h) * HD + tid];
     float out_v = (acc * s_gl) / (1.0f + expf(-g));
     out_h[((size_t)b * NUM_HEADS + h) * HD + tid] = __float2half(out_v);
+    pdl_trigger();
 }
 
 // Single-pass SWA decode (used for prefill B > 8)
@@ -2119,6 +2126,8 @@ attn_global_splitk_kernel(
     int warp = tid >> 5;
     int d4 = lane * 4;
 
+    pdl_wait();
+
     int qpos = *d_pos + b;
     int seq_len = qpos + 1;
     int chunk = (seq_len + SPLIT_K - 1) / SPLIT_K;
@@ -2132,6 +2141,7 @@ attn_global_splitk_kernel(
             out_sp[HD] = -1e30f;
             out_sp[HD + 1] = 0.0f;
         }
+        pdl_trigger();
         return;
     }
 
@@ -2200,6 +2210,7 @@ attn_global_splitk_kernel(
         }
         __syncthreads();
     }
+    pdl_trigger();
 }
 
 // Global Split-K Stage 2 Reduce + Attention Sink + Fused Gated Output -> FP16
@@ -2212,6 +2223,8 @@ attn_global_reduce_kernel(
     int h = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x; // 0..127
+
+    pdl_wait();
 
     const float* base = split_buf + ((size_t)b * NUM_HEADS + h) * SPLIT_K * (HD + 4);
     __shared__ float sm_m[SPLIT_K], sm_l[SPLIT_K], s_gl;
@@ -2248,6 +2261,7 @@ attn_global_reduce_kernel(
     float g = gate_in[((size_t)b * NUM_HEADS + h) * HD + tid];
     float out_v = (acc * s_gl) / (1.0f + expf(-g));
     out_h[((size_t)b * NUM_HEADS + h) * HD + tid] = __float2half(out_v);
+    pdl_trigger();
 }
 
 // Prefill Attention (both SWA and Global): grid = (NUM_HEADS, B), 128 threads
@@ -2616,6 +2630,8 @@ moe_nvfp4_w13_kernel(
 
 // All-8-Experts-Parallel-In-1-Warp NVFP4 Down Projection + Deterministic Weighted Sum!
 // 4 lanes per expert x 8 experts = 32 lanes (1 warp/row, 4 rows/CTA, 36/4 = 9 EXACT iters, 0% tail waste!)
+// CACHE_L2=false (B=1): ld.global.cs streaming; CACHE_L2=true (B=2..8): grid=(B, H/4) + __ldg for 96MB L2 expert reuse!
+template <bool CACHE_L2>
 __global__ void __launch_bounds__(128)
 moe_nvfp4_w2_sum_kernel(
     const uint8_t* __restrict__ w2_data,   // [128, 2304, 576]
@@ -2627,8 +2643,8 @@ moe_nvfp4_w2_sum_kernel(
     float* __restrict__ y_out) {           // [B, 2304]
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + warp; // 0..2303
-    int b = blockIdx.y;
+    int row = (CACHE_L2 ? blockIdx.y : blockIdx.x) * 4 + warp; // 0..2303
+    int b   = CACHE_L2 ? blockIdx.x : blockIdx.y;
     if (row >= H) return;
 
     pdl_wait();
@@ -2650,8 +2666,9 @@ moe_nvfp4_w2_sum_kernel(
     float acc = 0.0f;
     #pragma unroll
     for (int pair32 = t; pair32 < N_PAIRS; pair32 += 4) {
-        uint4 w16 = ld_stream_u4(w_row + pair32);
-        float2 sc = __half22float2(cvt_e4m3x2_to_half2(ld_scale_u16(s_row + pair32)));
+        uint4 w16 = CACHE_L2 ? __ldg(w_row + pair32) : ld_stream_u4(w_row + pair32);
+        uint16_t s16 = CACHE_L2 ? __ldg(s_row + pair32) : ld_scale_u16(s_row + pair32);
+        float2 sc = __half22float2(cvt_e4m3x2_to_half2(s16));
         const uint4* x4 = reinterpret_cast<const uint4*>(ih + (pair32 << 5));
         uint4 xv0 = __ldg(x4), xv1 = __ldg(x4 + 1);
         const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
@@ -2762,6 +2779,7 @@ moe_mxfp8_w13_kernel(
     pdl_trigger();
 }
 
+template <bool CACHE_L2>
 __global__ void __launch_bounds__(128)
 moe_mxfp8_w2_sum_kernel(
     const uint8_t* __restrict__ w2_data,   // [128, 2304, 1152]
@@ -2772,8 +2790,8 @@ moe_mxfp8_w2_sum_kernel(
     float* __restrict__ y_out) {           // [B, 2304]
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + warp;
-    int b = blockIdx.y;
+    int row = (CACHE_L2 ? blockIdx.y : blockIdx.x) * 4 + warp;
+    int b   = CACHE_L2 ? blockIdx.x : blockIdx.y;
     if (row >= H) return;
 
     pdl_wait();
@@ -2796,7 +2814,14 @@ moe_mxfp8_w2_sum_kernel(
     #pragma unroll
     for (int blk = t; blk < N_BLK; blk += 4) {
         const uint4* x4 = reinterpret_cast<const uint4*>(ih + (blk << 5));
-        acc += dot_mxfp8_block32(w_row + blk * 2, ld_scale_u8(s_row + blk), x4);
+        if constexpr (CACHE_L2) {
+            uint4 w0 = __ldg(w_row + blk * 2);
+            uint4 w1 = __ldg(w_row + blk * 2 + 1);
+            float sc = ue8m0_to_float(__ldg(s_row + blk));
+            acc = fmaf(dot_e4m3x8_f32(w0, x4) + dot_e4m3x8_f32(w1, x4 + 2), sc, acc);
+        } else {
+            acc += dot_mxfp8_block32(w_row + blk * 2, ld_scale_u8(s_row + blk), x4);
+        }
     }
     float ev = sub4_sum(acc) * rw;
     ev += __shfl_xor_sync(0xffffffffu, ev, 16);
@@ -3050,6 +3075,7 @@ moe_nvfp4_w13_grouped_kernel(
     pdl_trigger();
 }
 
+// Zero-Tail-Waste 4-Thread/Row Expert-Deduplicated NVFP4 w2 (32 rows/CTA, 36/4 = 9 EXACT iters, PDL!)
 __global__ void __launch_bounds__(128)
 moe_nvfp4_w2_grouped_kernel(
     const uint8_t* __restrict__ w2_data,
@@ -3060,14 +3086,15 @@ moe_nvfp4_w2_grouped_kernel(
     const int32_t* __restrict__ exp_offsets,
     const int32_t* __restrict__ sorted_pairs,
     float* __restrict__ y_out) {
+    pdl_wait();
     int slot = blockIdx.y;
     int num_active = exp_offsets[129];
-    if (slot >= num_active) return;
+    if (slot >= num_active) { pdl_trigger(); return; }
 
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + warp;
-    if (row >= H) return;
+    int r_loc = threadIdx.x >> 2; // 0..31 (32 rows/CTA)
+    int t_lane = threadIdx.x & 3; // 0..3  (36/4 = 9 EXACT iters, 64B coalesced, 0% tail waste!)
+    int row = blockIdx.x * 32 + r_loc;
+    if (row >= H) { pdl_trigger(); return; }
 
     int e = exp_offsets[130 + slot];
     int start = exp_offsets[e];
@@ -3078,6 +3105,49 @@ moe_nvfp4_w2_grouped_kernel(
     const uint4* w_row = reinterpret_cast<const uint4*>(w2_data + (size_t)e * EXP_DATA_STRIDE + (size_t)row * (INTER >> 1));
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(w2_scales + (size_t)e * EXP_SCALE_STRIDE + (size_t)row * (INTER >> 4));
     float fac = __ldg(w2_factors + e);
+
+    if (end - start == 1) {
+        int pair = sorted_pairs[start];
+        const __half* ih = inter_h + (size_t)pair * INTER;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int pair32 = t_lane; pair32 < (INTER >> 5); pair32 += 4) {
+            uint4 w16 = ld_stream_u4(w_row + pair32);
+            float2 sc = __half22float2(cvt_e4m3x2_to_half2(ld_scale_u16(s_row + pair32)));
+            const uint4* x4 = reinterpret_cast<const uint4*>(ih + (pair32 << 5));
+            uint4 xv0 = __ldg(x4), xv1 = __ldg(x4 + 1);
+            const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 h0, h1, h2, h3;
+            cvt_e2m1x8_to_half2x4(w16.x, h0, h1, h2, h3);
+            __half2 p0 = __hmul2(h0, xb0[0]), p1 = __hmul2(h1, xb0[1]);
+            p0 = __hfma2(h2, xb0[2], p0); p1 = __hfma2(h3, xb0[3], p1);
+            cvt_e2m1x8_to_half2x4(w16.y, h0, h1, h2, h3);
+            p0 = __hfma2(h0, xb1[0], p0); p1 = __hfma2(h1, xb1[1], p1);
+            p0 = __hfma2(h2, xb1[2], p0); p1 = __hfma2(h3, xb1[3], p1);
+            float2 pf = __half22float2(__hadd2(p0, p1));
+            acc = fmaf(pf.x + pf.y, sc.x, acc);
+
+            xv0 = __ldg(x4 + 2); xv1 = __ldg(x4 + 3);
+            xb0 = reinterpret_cast<const __half2*>(&xv0);
+            xb1 = reinterpret_cast<const __half2*>(&xv1);
+            cvt_e2m1x8_to_half2x4(w16.z, h0, h1, h2, h3);
+            p0 = __hmul2(h0, xb0[0]); p1 = __hmul2(h1, xb0[1]);
+            p0 = __hfma2(h2, xb0[2], p0); p1 = __hfma2(h3, xb0[3], p1);
+            cvt_e2m1x8_to_half2x4(w16.w, h0, h1, h2, h3);
+            p0 = __hfma2(h0, xb1[0], p0); p1 = __hfma2(h1, xb1[1], p1);
+            p0 = __hfma2(h2, xb1[2], p0); p1 = __hfma2(h3, xb1[3], p1);
+            pf = __half22float2(__hadd2(p0, p1));
+            acc = fmaf(pf.x + pf.y, sc.y, acc);
+        }
+        float v = sub4_sum(acc) * fac * topk_weights[pair];
+        if (t_lane == 0) {
+            int tok = pair / TOP_K;
+            atomicAdd(&y_out[(size_t)tok * H + row], v);
+        }
+        pdl_trigger();
+        return;
+    }
 
     constexpr int TILE = 4;
     for (int t0 = start; t0 < end; t0 += TILE) {
@@ -3090,7 +3160,7 @@ moe_nvfp4_w2_grouped_kernel(
             acc[t] = 0.0f;
         }
 
-        for (int pair32 = lane; pair32 < (INTER >> 5); pair32 += 32) {
+        for (int pair32 = t_lane; pair32 < (INTER >> 5); pair32 += 4) {
             uint4 w16 = ld_stream_u4(w_row + pair32);
             float2 sc = __half22float2(cvt_e4m3x2_to_half2(ld_scale_u16(s_row + pair32)));
             int koff = pair32 << 5;
@@ -3113,13 +3183,14 @@ moe_nvfp4_w2_grouped_kernel(
         }
 
         for (int t = 0; t < n; ++t) {
-            float v = warp_sum(acc[t]) * fac * topk_weights[pairs[t]];
-            if (lane == 0) {
+            float v = sub4_sum(acc[t]) * fac * topk_weights[pairs[t]];
+            if (t_lane == 0) {
                 int tok = pairs[t] / TOP_K;
                 atomicAdd(&y_out[(size_t)tok * H + row], v);
             }
         }
     }
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128)
@@ -3187,6 +3258,7 @@ moe_mxfp8_w13_grouped_kernel(
     pdl_trigger();
 }
 
+// Zero-Tail-Waste 4-Thread/Row Expert-Deduplicated MXFP8 w2 (32 rows/CTA, 36/4 = 9 EXACT iters, PDL!)
 __global__ void __launch_bounds__(128)
 moe_mxfp8_w2_grouped_kernel(
     const uint8_t* __restrict__ w2_data,
@@ -3196,14 +3268,15 @@ moe_mxfp8_w2_grouped_kernel(
     const int32_t* __restrict__ exp_offsets,
     const int32_t* __restrict__ sorted_pairs,
     float* __restrict__ y_out) {
+    pdl_wait();
     int slot = blockIdx.y;
     int num_active = exp_offsets[129];
-    if (slot >= num_active) return;
+    if (slot >= num_active) { pdl_trigger(); return; }
 
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + warp;
-    if (row >= H) return;
+    int r_loc = threadIdx.x >> 2; // 0..31 (32 rows/CTA)
+    int t_lane = threadIdx.x & 3; // 0..3  (36/4 = 9 EXACT iters!)
+    int row = blockIdx.x * 32 + r_loc;
+    if (row >= H) { pdl_trigger(); return; }
 
     int e = exp_offsets[130 + slot];
     int start = exp_offsets[e];
@@ -3213,6 +3286,24 @@ moe_mxfp8_w2_grouped_kernel(
     constexpr size_t EXP_SCALE_STRIDE = (size_t)H * (INTER >> 5);
     const uint4* w_row = reinterpret_cast<const uint4*>(w2_data + (size_t)e * EXP_DATA_STRIDE + (size_t)row * INTER);
     const uint8_t* s_row = w2_scales + (size_t)e * EXP_SCALE_STRIDE + (size_t)row * (INTER >> 5);
+
+    if (end - start == 1) {
+        int pair = sorted_pairs[start];
+        const __half* ih = inter_h + (size_t)pair * INTER;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int blk = t_lane; blk < (INTER >> 5); blk += 4) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(ih + (blk << 5));
+            acc += dot_mxfp8_block32(w_row + blk * 2, ld_scale_u8(s_row + blk), x4);
+        }
+        float v = sub4_sum(acc) * topk_weights[pair];
+        if (t_lane == 0) {
+            int tok = pair / TOP_K;
+            atomicAdd(&y_out[(size_t)tok * H + row], v);
+        }
+        pdl_trigger();
+        return;
+    }
 
     constexpr int TILE = 4;
     for (int t0 = start; t0 < end; t0 += TILE) {
@@ -3224,7 +3315,7 @@ moe_mxfp8_w2_grouped_kernel(
             pairs[t] = (t < n) ? sorted_pairs[t0 + t] : 0;
             acc[t] = 0.0f;
         }
-        for (int blk = lane; blk < (INTER >> 5); blk += 32) {
+        for (int blk = t_lane; blk < (INTER >> 5); blk += 4) {
             uint4 w0 = ld_stream_u4(w_row + blk * 2), w1 = ld_stream_u4(w_row + blk * 2 + 1);
             float sc = ue8m0_to_float(ld_scale_u8(s_row + blk));
             for (int t = 0; t < n; ++t) {
@@ -3233,13 +3324,14 @@ moe_mxfp8_w2_grouped_kernel(
             }
         }
         for (int t = 0; t < n; ++t) {
-            float v = warp_sum(acc[t]) * topk_weights[pairs[t]];
-            if (lane == 0) {
+            float v = sub4_sum(acc[t]) * topk_weights[pairs[t]];
+            if (t_lane == 0) {
                 int tok = pairs[t] / TOP_K;
                 atomicAdd(&y_out[(size_t)tok * H + row], v);
             }
         }
     }
+    pdl_trigger();
 }
 
 // ============================================================================
@@ -3475,6 +3567,71 @@ unembed_softcap_batched_kernel(
             block_max_idx[(size_t)b * LM_BLOCKS + bid] = bi;
         }
         __syncthreads();
+    }
+    pdl_trigger();
+}
+
+// Zero-Tail-Waste Half-Warp B=1 FP8 Unembed [200058, 2304] (16 threads/row, 8 rows/CTA, 144/16 = 9 EXACT iters!)
+template <bool WRITE_LOGITS>
+__global__ void __launch_bounds__(128)
+unembed_softcap_fp8_b1_kernel(
+    const void* __restrict__ w_data,
+    const float* __restrict__ row_scales,
+    const __half* __restrict__ x_h,
+    float* __restrict__ out_logits,
+    float* __restrict__ block_max_val,
+    int32_t* __restrict__ block_max_idx) {
+    int bid = blockIdx.x;
+    int hw = threadIdx.x >> 4;   // 0..7 (8 rows/CTA)
+    int lane = threadIdx.x & 15; // 0..15 (144/16 = 9 EXACT iters, 0% tail waste!)
+
+    pdl_wait();
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+
+    int stride = LM_BLOCKS * 8;
+    for (int row = bid * 8 + hw; row < UNPADDED_VOCAB; row += stride) {
+        const uint4* wr = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w_data) + (size_t)row * H);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int blk = lane; blk < (H >> 4); blk += 16) {
+            uint4 w16 = ld_stream_u4(wr + blk);
+            const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (blk << 4));
+            uint4 xv0 = __ldg(x4), xv1 = __ldg(x4 + 1);
+            const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+            __half2 p0 = __hmul2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.x & 0xFFFFu)), xb0[0]);
+            __half2 p1 = __hmul2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.x >> 16)), xb0[1]);
+            p0 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.y & 0xFFFFu)), xb0[2], p0);
+            p1 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.y >> 16)), xb0[3], p1);
+            p0 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.z & 0xFFFFu)), xb1[0], p0);
+            p1 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.z >> 16)), xb1[1], p1);
+            p0 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.w & 0xFFFFu)), xb1[2], p0);
+            p1 = __hfma2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(w16.w >> 16)), xb1[3], p1);
+            float2 pf = __half22float2(__hadd2(p0, p1));
+            acc += pf.x + pf.y;
+        }
+        float v = softcap(half_warp_sum(acc) * __ldg(row_scales + row), LOGIT_SOFTCAP);
+        if (lane == 0) {
+            if constexpr (WRITE_LOGITS) out_logits[row] = v;
+            if (v > best_v || (v == best_v && row < best_i)) { best_v = v; best_i = row; }
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if (lane == 0) { sm_v[hw] = best_v; sm_i[hw] = best_i; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sm_v[0];
+        int32_t bi = sm_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) { bv = sm_v[w]; bi = sm_i[w]; }
+        }
+        block_max_val[bid] = bv;
+        block_max_idx[bid] = bi;
     }
     pdl_trigger();
 }
@@ -4301,18 +4458,18 @@ void ink2_attn_forward(
     __half* oh = static_cast<__half*>(out_h);
     if (!is_global) {
         if (B <= 8) {
-            ink2::attn_swa_splitk_kernel<<<dim3(ink2::SWA_SPLIT_K, ink2::NUM_KV_HEADS, B), 128, 0, s>>>(
+            llm5090::launch_pdl(ink2::attn_swa_splitk_kernel, dim3(ink2::SWA_SPLIT_K, ink2::NUM_KV_HEADS, B), 128, s,
                 q, rel_bias, k_cache, v_cache, k_scale, v_scale, kv_fmt, split_buf, d_pos);
-            ink2::attn_swa_reduce_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
+            llm5090::launch_pdl(ink2::attn_swa_reduce_kernel, dim3(ink2::NUM_HEADS, B), 128, s,
                 split_buf, gate, sink, oh);
         } else {
             ink2::attn_swa_decode_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
                 q, gate, rel_bias, sink, k_cache, v_cache, k_scale, v_scale, kv_fmt, oh, d_pos);
         }
     } else if (B <= 8) {
-        ink2::attn_global_splitk_kernel<<<dim3(ink2::SPLIT_K, ink2::NUM_KV_HEADS, B), 128, 0, s>>>(
+        llm5090::launch_pdl(ink2::attn_global_splitk_kernel, dim3(ink2::SPLIT_K, ink2::NUM_KV_HEADS, B), 128, s,
             q, rel_bias, k_cache, v_cache, k_scale, v_scale, kv_fmt, split_buf, d_pos);
-        ink2::attn_global_reduce_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
+        llm5090::launch_pdl(ink2::attn_global_reduce_kernel, dim3(ink2::NUM_HEADS, B), 128, s,
             split_buf, gate, sink, oh);
     } else {
         ink2::attn_prefill_kernel<<<dim3(ink2::NUM_HEADS, B), 128, 0, s>>>(
@@ -4360,7 +4517,7 @@ void ink2_moe_nvfp4(
         dim3 g1((ink2::INTER + 15) / 16, ink2::TOP_K);
         dim3 g2((ink2::H + 3) / 4, 1);
         llm5090::launch_pdl(ink2::moe_nvfp4_w13_kernel, g1, 128, s, d13, w13_scales, w13_factors, xh, topk_ids, ih);
-        llm5090::launch_pdl(ink2::moe_nvfp4_w2_sum_kernel, g2, 128, s, d2, w2_scales, w2_factors, ih, topk_ids, topk_weights, y_out);
+        llm5090::launch_pdl(ink2::moe_nvfp4_w2_sum_kernel<false>, g2, 128, s, d2, w2_scales, w2_factors, ih, topk_ids, topk_weights, y_out);
     } else if (B <= 8) {
         int max_act = (B * ink2::TOP_K < ink2::NUM_EXPERTS) ? (B * ink2::TOP_K) : ink2::NUM_EXPERTS;
         llm5090::launch_pdl(ink2::moe_group_tokens_zero_y_kernel, dim3(1), 128, s,
@@ -4368,14 +4525,14 @@ void ink2_moe_nvfp4(
         dim3 g1((ink2::INTER + 15) / 16, max_act);
         llm5090::launch_pdl(ink2::moe_nvfp4_w13_grouped_kernel, g1, 128, s,
             d13, w13_scales, w13_factors, xh, exp_offsets, sorted_pairs, ih);
-        dim3 g2((ink2::H + 3) / 4, B);
-        llm5090::launch_pdl(ink2::moe_nvfp4_w2_sum_kernel, g2, 128, s,
+        dim3 g2(B, (ink2::H + 3) / 4);
+        llm5090::launch_pdl(ink2::moe_nvfp4_w2_sum_kernel<true>, g2, 128, s,
             d2, w2_scales, w2_factors, ih, topk_ids, topk_weights, y_out);
     } else {
         ink2::moe_group_tokens_zero_y_kernel<<<1, 128, 0, s>>>(topk_ids, B * ink2::TOP_K, exp_offsets, sorted_pairs, y_out, B * ink2::H, 1);
         dim3 g1((ink2::INTER + 15) / 16, ink2::NUM_EXPERTS);
         ink2::moe_nvfp4_w13_grouped_kernel<<<g1, 128, 0, s>>>(d13, w13_scales, w13_factors, xh, exp_offsets, sorted_pairs, ih);
-        dim3 g2((ink2::H + 3) / 4, ink2::NUM_EXPERTS);
+        dim3 g2((ink2::H + 31) / 32, ink2::NUM_EXPERTS);
         ink2::moe_nvfp4_w2_grouped_kernel<<<g2, 128, 0, s>>>(d2, w2_scales, w2_factors, ih, topk_weights, exp_offsets, sorted_pairs, y_out);
     }
 }
@@ -4396,7 +4553,7 @@ void ink2_moe_mxfp8(
         dim3 g1((ink2::INTER + 15) / 16, ink2::TOP_K);
         dim3 g2((ink2::H + 3) / 4, 1);
         llm5090::launch_pdl(ink2::moe_mxfp8_w13_kernel, g1, 128, s, d13, w13_scales, xh, topk_ids, ih);
-        llm5090::launch_pdl(ink2::moe_mxfp8_w2_sum_kernel, g2, 128, s, d2, w2_scales, ih, topk_ids, topk_weights, y_out);
+        llm5090::launch_pdl(ink2::moe_mxfp8_w2_sum_kernel<false>, g2, 128, s, d2, w2_scales, ih, topk_ids, topk_weights, y_out);
     } else if (B <= 8) {
         int max_act = (B * ink2::TOP_K < ink2::NUM_EXPERTS) ? (B * ink2::TOP_K) : ink2::NUM_EXPERTS;
         llm5090::launch_pdl(ink2::moe_group_tokens_zero_y_kernel, dim3(1), 128, s,
@@ -4404,14 +4561,14 @@ void ink2_moe_mxfp8(
         dim3 g1((ink2::INTER + 15) / 16, max_act);
         llm5090::launch_pdl(ink2::moe_mxfp8_w13_grouped_kernel, g1, 128, s,
             d13, w13_scales, xh, exp_offsets, sorted_pairs, ih);
-        dim3 g2((ink2::H + 3) / 4, B);
-        llm5090::launch_pdl(ink2::moe_mxfp8_w2_sum_kernel, g2, 128, s,
+        dim3 g2(B, (ink2::H + 3) / 4);
+        llm5090::launch_pdl(ink2::moe_mxfp8_w2_sum_kernel<true>, g2, 128, s,
             d2, w2_scales, ih, topk_ids, topk_weights, y_out);
     } else {
         ink2::moe_group_tokens_zero_y_kernel<<<1, 128, 0, s>>>(topk_ids, B * ink2::TOP_K, exp_offsets, sorted_pairs, y_out, B * ink2::H, 1);
         dim3 g1((ink2::INTER + 15) / 16, ink2::NUM_EXPERTS);
         ink2::moe_mxfp8_w13_grouped_kernel<<<g1, 128, 0, s>>>(d13, w13_scales, xh, exp_offsets, sorted_pairs, ih);
-        dim3 g2((ink2::H + 3) / 4, ink2::NUM_EXPERTS);
+        dim3 g2((ink2::H + 31) / 32, ink2::NUM_EXPERTS);
         ink2::moe_mxfp8_w2_grouped_kernel<<<g2, 128, 0, s>>>(d2, w2_scales, ih, topk_weights, exp_offsets, sorted_pairs, y_out);
     }
 }
@@ -4466,7 +4623,7 @@ static void launch_unembed_batched(
     if (is_fp8) {
         if (wr) {
             switch (B) {
-                case 1: llm5090::launch_pdl(ink2::unembed_softcap_batched_kernel<1, true, true>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, out_logits, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(ink2::unembed_softcap_fp8_b1_kernel<true>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, out_logits, scratch_val, scratch_idx); break;
                 case 2: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<2, true>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, out_logits, scratch_val, scratch_idx); break;
                 case 3: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<3, true>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, out_logits, scratch_val, scratch_idx); break;
                 case 4: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<4, true>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, out_logits, scratch_val, scratch_idx); break;
@@ -4477,7 +4634,7 @@ static void launch_unembed_batched(
             }
         } else {
             switch (B) {
-                case 1: llm5090::launch_pdl(ink2::unembed_softcap_batched_kernel<1, true, false>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(ink2::unembed_softcap_fp8_b1_kernel<false>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, (float*)nullptr, scratch_val, scratch_idx); break;
                 case 2: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<2, false>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, (float*)nullptr, scratch_val, scratch_idx); break;
                 case 3: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<3, false>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, (float*)nullptr, scratch_val, scratch_idx); break;
                 case 4: llm5090::launch_pdl(ink2::unembed_softcap_tc_kernel<4, false>, dim3(ink2::LM_BLOCKS), 128, s, wd, rs, xh, (float*)nullptr, scratch_val, scratch_idx); break;

@@ -127,7 +127,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var use_mtp: bool = true;
     var mtp_k: u32 = 4;
     var mtp_k_explicit: bool = false;
-    var spec_threshold: f32 = 0.30;
+    var spec_threshold: f32 = 0.45;
     var embed_on_host: bool = false;
     var offload_layers: u32 = 0;
     var raw_prompt: bool = false;
@@ -221,7 +221,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             mtp_k_explicit = true;
         } else if (std.mem.eql(u8, arg, "--spec-threshold") and arg_i + 1 < argv.len) {
             arg_i += 1;
-            spec_threshold = std.fmt.parseFloat(f32, std.mem.span(argv[arg_i])) catch 0.30;
+            spec_threshold = std.fmt.parseFloat(f32, std.mem.span(argv[arg_i])) catch 0.45;
         } else if (std.mem.eql(u8, arg, "--image") and arg_i + 1 < argv.len) {
             arg_i += 1;
             image_path = std.mem.span(argv[arg_i]);

@@ -1344,6 +1344,11 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
             _ = sys.close(cfd);
             continue;
         }
+        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/favicon.svg") or std.mem.eql(u8, req.path, "/favicon.ico"))) {
+            _ = inkling2_server_mod.send_http(cfd, "200 OK", "image/svg+xml", router_ui.favicon_svg);
+            _ = sys.close(cfd);
+            continue;
+        }
         if (std.mem.eql(u8, req.path, "/health") or std.mem.eql(u8, req.path, "/")) {
             var w = sys.BufWriter.init(ctrl_resp_buf);
             state.lock();

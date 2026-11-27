@@ -5,6 +5,34 @@
 // - Per-model Load/Swap/Unload + full option tuning (mode, kv, swa_kv, ctx, embed_on_host, offload_layers, MTP, effort, sampling, ablation)
 // - Interactive Streaming Playground with Single Model & Side-by-Side Dual Compare modes
 
+pub const favicon_svg: []const u8 =
+    \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    \\  <defs>
+    \\    <radialGradient id="bg" cx="50%" cy="24%" r="72%">
+    \\      <stop offset="0%" stop-color="#142a4e"/>
+    \\      <stop offset="100%" stop-color="#0a0f1b"/>
+    \\    </radialGradient>
+    \\    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+    \\      <stop offset="0%" stop-color="#38bdf8"/>
+    \\      <stop offset="100%" stop-color="#818cf8"/>
+    \\    </linearGradient>
+    \\  </defs>
+    \\  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.2"/>
+    \\  <g stroke="#38bdf8" stroke-width="2" stroke-linecap="round" opacity="0.8">
+    \\    <line x1="20" y1="9" x2="20" y2="14"/><line x1="28" y1="9" x2="28" y2="14"/><line x1="36" y1="9" x2="36" y2="14"/><line x1="44" y1="9" x2="44" y2="14"/>
+    \\    <line x1="20" y1="50" x2="20" y2="55"/><line x1="28" y1="50" x2="28" y2="55"/><line x1="36" y1="50" x2="36" y2="55"/><line x1="44" y1="50" x2="44" y2="55"/>
+    \\  </g>
+    \\  <g stroke="#818cf8" stroke-width="2" stroke-linecap="round" opacity="0.8">
+    \\    <line x1="9" y1="20" x2="14" y2="20"/><line x1="9" y1="28" x2="14" y2="28"/><line x1="9" y1="36" x2="14" y2="36"/><line x1="9" y1="44" x2="14" y2="44"/>
+    \\    <line x1="50" y1="20" x2="55" y2="20"/><line x1="50" y1="28" x2="55" y2="28"/><line x1="50" y1="36" x2="55" y2="36"/><line x1="50" y1="44" x2="55" y2="44"/>
+    \\  </g>
+    \\  <rect x="14" y="14" width="36" height="36" rx="7" fill="#0f182c" stroke="#38bdf8" stroke-width="2"/>
+    \\  <polygon points="35,18 24,33 32,33 28.5,46 40.5,30.5 32.5,30.5" fill="#38efd2"/>
+    \\  <circle cx="19.5" cy="19.5" r="2.6" fill="#38bdf8"/>
+    \\  <circle cx="44.5" cy="44.5" r="2.6" fill="#a78bfa"/>
+    \\</svg>
+;
+
 pub const html: []const u8 =
     \\<!DOCTYPE html>
     \\<html lang="en">
@@ -12,6 +40,7 @@ pub const html: []const u8 =
     \\<meta charset="UTF-8">
     \\<meta name="viewport" content="width=device-width,initial-scale=1">
     \\<title>llm-engine-5090 · Control Center</title>
+    \\<link rel="icon" type="image/svg+xml" href="/favicon.svg">
     \\<style>
     \\:root{
     \\  --bg:#0b0f17;--surface:#121826;--surface2:#182133;--border:#26324a;
@@ -108,6 +137,7 @@ pub const html: []const u8 =
     \\<div class="wrap">
     \\  <header>
     \\    <div class="brand">
+    \\      <img src="/favicon.svg" alt="llm-engine-5090" width="34" height="34" style="border-radius:8px;flex-shrink:0">
     \\      <span class="dot" id="hdr-dot"></span>
     \\      <div>
     \\        <h1>llm-engine-5090 · Control Center</h1>
@@ -136,6 +166,7 @@ pub const html: []const u8 =
     \\      <label class="toggle"><input type="checkbox" id="chk-cores" onchange="toggleCoResident(this.checked)"> Co-Resident Mode</label>
     \\    </div>
     \\    <div class="btn-group">
+    \\      <button class="sm" onclick="copyText(location.origin + '/v1','OpenAI Base URL')">Copy API URL</button>
     \\      <button class="sm" onclick="loadAll()">Load All</button>
     \\      <button class="sm" onclick="clearCache()">Clear Prefix Cache</button>
     \\      <button class="sm danger" onclick="unloadModel('')">Unload All</button>
@@ -185,6 +216,10 @@ pub const html: []const u8 =
     \\  el.textContent = msg;
     \\  box.appendChild(el);
     \\  setTimeout(()=>{ el.remove(); }, 4500);
+    \\}
+    \\
+    \\function copyText(val, label){
+    \\  navigator.clipboard?.writeText(val).then(()=>toast(`Copied ${label}: ${val}`)).catch(()=>toast(`${label}: ${val}`));
     \\}
     \\
     \\function fmtUp(s){

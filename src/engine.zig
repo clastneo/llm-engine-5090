@@ -17,7 +17,7 @@ const arena_mod = @import("arena.zig");
 const vision_mod = @import("vision.zig");
 
 pub const prefill_chunk_max: u32 = 512;
-pub const spec_max_batch: u32 = 8;
+pub const spec_max_batch: u32 = 32;
 
 pub const SampleParams = struct {
     temperature: f32 = 0.0,
@@ -491,7 +491,7 @@ pub const Qwen38Engine = struct {
     }
 
     fn run_linear(self: *Qwen38Engine, w: *const cuda.CLinearWeight, x_h: *const anyopaque, y: [*]f32, B: i32) void {
-        if (B <= 8) {
+        if (B <= 8 or (B <= 32 and w.kind != @intFromEnum(constants.WeightKind.bf16))) {
             cuda.le5090_launch_linear_h(w, x_h, y, B, self.stream);
         } else {
             cuda.le5090_launch_prefill_gemm_h(w, x_h, y, self.d_w_f16_scratch, B, self.stream);
@@ -499,7 +499,7 @@ pub const Qwen38Engine = struct {
     }
 
     fn run_bf16_small(self: *Qwen38Engine, w_ptr: *const anyopaque, x_h: *const anyopaque, y: [*]f32, rows: i32, cols: i32, B: i32) void {
-        if (B <= 8) {
+        if (B <= 32) {
             cuda.qwen38_bf16_linear_h(w_ptr, x_h, y, rows, cols, B, self.stream);
         } else {
             const lw: cuda.CLinearWeight = .{
@@ -639,7 +639,7 @@ pub const Qwen38Engine = struct {
             self.d_rope_delta,
             self.stream,
         );
-        if (B <= 8) {
+        if (B <= 32) {
             cuda.qwen38_full_attn_decode(
                 self.d_z_or_q,
                 self.d_qkv_or_qg,
@@ -672,7 +672,7 @@ pub const Qwen38Engine = struct {
         self.run_linear(&mtp.o_proj, self.d_attn_o_h, self.d_y, B);
         cuda.qwen38_res_add_ablate_rmsnorm_f16(self.d_x, self.d_y, mtp.post_norm.?, self.d_norm_h, null, null, null, B, self.stream);
 
-        if (B <= 8 and mtp.gate_proj.kind == @intFromEnum(constants.WeightKind.nvfp4)) {
+        if (B <= 32 and mtp.gate_proj.kind == @intFromEnum(constants.WeightKind.nvfp4)) {
             cuda.le5090_launch_fused_gate_up_swiglu(&mtp.gate_proj, &mtp.up_proj, self.d_norm_h, self.d_mlp_h, B, self.stream);
         } else {
             self.run_linear(&mtp.gate_proj, self.d_norm_h, self.d_gate, B);
@@ -801,7 +801,7 @@ pub const Qwen38Engine = struct {
                     self.stream,
                 );
 
-                if (B <= 8) {
+                if (B <= 32) {
                     cuda.qwen38_full_attn_decode(
                         self.d_z_or_q,
                         self.d_qkv_or_qg,
@@ -898,7 +898,7 @@ pub const Qwen38Engine = struct {
                 down_w.data = @ptrCast(sbase + @as(usize, @intCast(qw.mlp_blob_off_down_d)));
                 down_w.scales = @ptrCast(sbase + @as(usize, @intCast(qw.mlp_blob_off_down_s)));
             }
-            if (B <= 8) {
+            if (B <= 32) {
                 cuda.le5090_launch_fused_gate_up_swiglu(&gate_w, &up_w, self.d_norm_h, self.d_mlp_h, B, self.stream);
             } else {
                 self.run_linear(&gate_w, self.d_norm_h, self.d_gate, B);
@@ -1344,9 +1344,9 @@ pub const Qwen38Engine = struct {
         }
 
         // Lossless Hybrid Speculative Loop:
-        // 1. N-gram Copy-Decode (0 ms draft) for verbatim code/JSON/edits
+        // 1. Wide Copy-Decode (0 ms draft, up to B=32 via Blackwell TC Wide kernels!) for verbatim code/JSON/edits
         // 2. GPU-Chained Zero-Sync Graphed Native Qwen3.8 NVFP4 MTP + Adaptive k + Graphed 2-Launch GDN Rollback!
-        const mtp_k_base: usize = @min(@as(usize, self.mtp_k), spec_max_batch - 1);
+        const mtp_k_base: usize = @min(@as(usize, self.mtp_k), 7);
         var cur_k: usize = mtp_k_base;
         var draft: [spec_max_batch]i32 = undefined;
 
@@ -1371,9 +1371,9 @@ pub const Qwen38Engine = struct {
 
             const P: u32 = self.cur_pos;
 
-            // 1. Try O(1) SuffixDecoding longest-match Copy-Decode (min_match=6); else GPU-chain Native Qwen3.8 MTP -> Verify!
+            // 1. Try O(1) SuffixDecoding longest-match Wide Copy-Decode (min_match=5, up to k=31 -> B=32!); else GPU-chain Native MTP!
             self.suffix_idx.index_upto(self.h_history, hist_len);
-            var k: usize = self.suffix_idx.lookup(self.h_history, hist_len, 6, @min(max_k, 7), &draft);
+            var k: usize = self.suffix_idx.lookup(self.h_history, hist_len, 5, max_k, &draft);
             const used_lookup: bool = (k > 0);
             if (used_lookup) {
                 const B: usize = k + 1;

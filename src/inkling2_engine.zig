@@ -171,7 +171,7 @@ pub const Inkling2Engine = struct {
     use_graphs: bool = true,
     use_mtp: bool = true,
     mtp_k: u32 = 7,
-    spec_threshold: f32 = 0.30, // Cumulative DSpark confidence cutoff (<=0 disables early cutoff)
+    spec_threshold: f32 = 0.45, // Cumulative DSpark confidence cutoff (<=0 disables early cutoff)
     cur_pos: u32 = 0,
     has_dspark: bool = false,
 
