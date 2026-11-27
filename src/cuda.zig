@@ -984,6 +984,34 @@ pub extern "c" fn raon1_moe_mxfp8_b1_fused_shared(
     y_out: [*]f32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn raon1_fused_gate_up_situ_router_nvfp4_b1(
+    wg: *const CLinearWeight,
+    wu: *const CLinearWeight,
+    w_router: ?*const anyopaque,
+    gate_bias: ?[*]const f32,
+    x_h: *const anyopaque,
+    act_h: *anyopaque,
+    router_logits: ?[*]f32,
+    topk_ids: ?[*]i32,
+    topk_weights: ?[*]f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn raon1_moe_nvfp4_b1_fused_shared(
+    w13_data: *const anyopaque,
+    w13_scales: [*]const u8,
+    w13_gscales: [*]const f32,
+    w2_data: *const anyopaque,
+    w2_scales: [*]const u8,
+    w2_gscales: [*]const f32,
+    sh_down: *const CLinearWeight,
+    sh_act_h: *const anyopaque,
+    x_h: *const anyopaque,
+    topk_ids: [*]const i32,
+    topk_weights: [*]const f32,
+    inter_h: *anyopaque,
+    y_out: [*]f32,
+    stream: ?*anyopaque,
+) void;
 pub extern "c" fn raon1_rda_conv1d_silu(
     q: [*]f32,
     k: [*]f32,

@@ -663,6 +663,19 @@ pub const Raon1Engine = struct {
                     self.d_branch_in_h, self.d_topk_ids, self.d_topk_weights,
                     self.d_inter_h, self.d_branch_out, s,
                 );
+            } else if (batch_size == 1 and w.is_nvfp4 and lw.shared_gate.kind == 2 and lw.shared_down.kind == 2) {
+                // Fused B=1 NVFP4 Shared(gate+up+SiTU-GLU) + Router + Top-6, then Fused Routed w13 + (Routed w2 + Shared down)!
+                cuda.raon1_fused_gate_up_situ_router_nvfp4_b1(
+                    &lw.shared_gate, &lw.shared_up, lw.router_w.?, lw.router_bias.?,
+                    self.d_branch_in_h, self.d_dense_act_h, self.d_router_logits, self.d_topk_ids, self.d_topk_weights, s,
+                );
+                cuda.raon1_moe_nvfp4_b1_fused_shared(
+                    lw.w13_data.?, lw.w13_scale.?, lw.w13_gscales.?,
+                    lw.w2_data.?, lw.w2_scale.?, lw.w2_gscales.?,
+                    &lw.shared_down, self.d_dense_act_h,
+                    self.d_branch_in_h, self.d_topk_ids, self.d_topk_weights,
+                    self.d_inter_h, self.d_branch_out, s,
+                );
             } else {
                 // Shared expert
                 cuda.raon1_linear_h(&lw.shared_gate, self.d_branch_in_h, self.d_dense_g, self.d_bf16_scratch, self.d_w_bf16_scratch, B, s);

@@ -2263,6 +2263,177 @@ moe_nvfp4_w2_sum_add_shared_kernel(
     pdl_trigger();
 }
 
+// Active-Expert Grouped NVFP4 w2 (B=2..8, mirrors moe_mxfp8_w2_grouped_kernel): reads each active
+// expert's w2 ONCE per CTA, dequantizes w16 ONCE per (row, blk), atomically accumulates into y_out
+// (pre-initialized with shared_out via D2D memcpy by the launcher).
+__global__ void __launch_bounds__(128)
+moe_nvfp4_w2_grouped_kernel(
+    const uint8_t* __restrict__ w2_data,
+    const uint8_t* __restrict__ w2_scales,
+    const float* __restrict__ w2_gscales,
+    const __half* __restrict__ inter_h,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    float* __restrict__ y_out) {
+  int slot = blockIdx.y;
+  if (slot >= exp_offsets[129]) return;
+  int hw = threadIdx.x >> 4;
+  int lane = threadIdx.x & 15;
+  int row = blockIdx.x * 8 + hw;
+  if (row >= H) return;
+
+  int e = exp_offsets[130 + slot];
+  int start = exp_offsets[e];
+  int end = exp_offsets[e + 1];
+  constexpr size_t EXP_D = (size_t)H * (MOE_INTER >> 1);
+  constexpr size_t EXP_S = (size_t)H * (MOE_INTER >> 4);
+  constexpr int N_BLK = MOE_INTER >> 5; // 34
+  const uint4* w_row = reinterpret_cast<const uint4*>(w2_data + (size_t)e * EXP_D + (size_t)row * (MOE_INTER >> 1));
+  const uint16_t* s_row = reinterpret_cast<const uint16_t*>(w2_scales + (size_t)e * EXP_S + (size_t)row * (MOE_INTER >> 4));
+  float e_gs = __ldg(w2_gscales + e);
+
+  constexpr int TILE = 8;
+  for (int t0 = start; t0 < end; t0 += TILE) {
+    int n = min(TILE, end - t0);
+    int pairs[TILE]; float acc[TILE];
+    #pragma unroll
+    for (int t = 0; t < TILE; ++t) {
+      pairs[t] = (t < n) ? sorted_pairs[t0 + t] : 0;
+      acc[t] = 0.0f;
+    }
+    for (int blk = lane; blk < N_BLK; blk += 16) {
+      uint4 gw = ld_stream_u4(w_row + blk);
+      float2 scf = __half22float2(cvt_e4m3x2_to_half2(ld_scale_u16(s_row + blk)));
+      __half2 wh[8], wh2[8];
+      cvt_e2m1x8_to_half2x4(gw.x, wh[0], wh[1], wh[2], wh[3]);
+      cvt_e2m1x8_to_half2x4(gw.y, wh[4], wh[5], wh[6], wh[7]);
+      cvt_e2m1x8_to_half2x4(gw.z, wh2[0], wh2[1], wh2[2], wh2[3]);
+      cvt_e2m1x8_to_half2x4(gw.w, wh2[4], wh2[5], wh2[6], wh2[7]);
+      for (int t = 0; t < n; ++t) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(inter_h + (size_t)pairs[t] * MOE_INTER + (blk << 5));
+        acc[t] = fmaf(dot16_h2(wh, x4), scf.x, fmaf(dot16_h2(wh2, x4 + 2), scf.y, acc[t]));
+      }
+    }
+    for (int t = 0; t < n; ++t) {
+      float v = half_warp_sum(acc[t]) * topk_weights[pairs[t]] * e_gs;
+      if (lane == 0) atomicAdd(&y_out[(size_t)(pairs[t] / TOP_K) * H + row], v);
+    }
+  }
+}
+
+// B=1 Flattened 7-Expert (6 Routed NVFP4 + 1 Shared NVFP4) w2 in ONE launch!
+// 7 * 34 = 238 blocks of 32 -> 238/16 = 14.875 iters (99.2% warp efficiency vs 70.8%!) + 1 single half_warp_sum!
+__global__ void __launch_bounds__(128)
+moe_nvfp4_w2_fused_shared_b1_kernel(
+    const uint8_t* __restrict__ w2_data,
+    const uint8_t* __restrict__ w2_scales,
+    const float* __restrict__ w2_gscales,
+    const __half* __restrict__ inter_h,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ sh_down_data,
+    const uint8_t* __restrict__ sh_down_scales,
+    float sh_down_gscale,
+    const __half* __restrict__ sh_act_h,
+    float* __restrict__ y_out) {
+  int hw = threadIdx.x >> 4;   // 0..7
+  int lane = threadIdx.x & 15; // 0..15
+  int row = blockIdx.x * 8 + hw;
+  if (row >= H) return;
+  pdl_wait();
+
+  __shared__ int32_t s_ids[TOP_K];
+  __shared__ float s_w[TOP_K];
+  if (threadIdx.x < TOP_K) {
+    s_ids[threadIdx.x] = topk_ids[threadIdx.x];
+    s_w[threadIdx.x] = topk_weights[threadIdx.x];
+  }
+  __syncthreads();
+
+  constexpr size_t EXP_D = (size_t)H * (MOE_INTER >> 1);
+  constexpr size_t EXP_S = (size_t)H * (MOE_INTER >> 4);
+  constexpr int N_BLK = MOE_INTER >> 5;        // 34
+  constexpr int TOT_BLK = (TOP_K + 1) * N_BLK; // 238
+
+  const uint4* sh_row = reinterpret_cast<const uint4*>(sh_down_data + (size_t)row * (MOE_INTER >> 1));
+  const uint16_t* sh_scales = reinterpret_cast<const uint16_t*>(sh_down_scales + (size_t)row * (MOE_INTER >> 4));
+
+  float tot = 0.0f;
+  for (int idx = lane; idx < TOT_BLK; idx += 16) {
+    int slot = idx / N_BLK;
+    int blk = idx - slot * N_BLK;
+    if (slot < TOP_K) {
+      int e = s_ids[slot];
+      float rw = s_w[slot] * __ldg(w2_gscales + e);
+      const uint4* w_row = reinterpret_cast<const uint4*>(w2_data + (size_t)e * EXP_D + (size_t)row * (MOE_INTER >> 1));
+      const uint16_t* s_row = reinterpret_cast<const uint16_t*>(w2_scales + (size_t)e * EXP_S + (size_t)row * (MOE_INTER >> 4));
+      const uint4* x4 = reinterpret_cast<const uint4*>(inter_h + (size_t)slot * MOE_INTER + (blk << 5));
+      tot = fmaf(dot_nvfp4_chunk32(ld_stream_u4(w_row + blk), ld_scale_u16(s_row + blk), x4), rw, tot);
+    } else {
+      const uint4* x4 = reinterpret_cast<const uint4*>(sh_act_h + (blk << 5));
+      tot = fmaf(dot_nvfp4_chunk32(ld_stream_u4(sh_row + blk), ld_scale_u16(sh_scales + blk), x4), sh_down_gscale, tot);
+    }
+  }
+  float res = half_warp_sum(tot);
+  if (lane == 0) y_out[row] = res;
+  pdl_trigger();
+}
+
+// Fused B=1 NVFP4 Gate + Up + SiTU-GLU -> FP16 (+ optional BF16 MoE router logits in the SAME launch!)
+__global__ void __launch_bounds__(128)
+fused_gate_up_situ_router_nvfp4_b1_kernel(
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ sg, float g_gs,
+    const uint8_t* __restrict__ wu, const uint8_t* __restrict__ su, float u_gs,
+    const __nv_bfloat16* __restrict__ w_router, // optional [128, 2560]
+    const __half* __restrict__ x_h,
+    __half* __restrict__ act_h,
+    float* __restrict__ router_logits,          // optional [128]
+    int N_inter) {
+  int hw = threadIdx.x >> 4;
+  int lane = threadIdx.x & 15;
+  int gid = blockIdx.x * 8 + hw;
+  int total = N_inter + (w_router ? NUM_EXPERTS : 0);
+  if (gid >= total) return;
+  pdl_wait();
+
+  if (gid < N_inter) {
+    const uint4* wgr = reinterpret_cast<const uint4*>(wg + (size_t)gid * (H >> 1));
+    const uint16_t* sgp = reinterpret_cast<const uint16_t*>(sg + (size_t)gid * (H >> 4));
+    const uint4* wur = reinterpret_cast<const uint4*>(wu + (size_t)gid * (H >> 1));
+    const uint16_t* sup = reinterpret_cast<const uint16_t*>(su + (size_t)gid * (H >> 4));
+    float ag = 0.0f, au = 0.0f;
+    #pragma unroll
+    for (int blk = lane; blk < (H >> 5); blk += 16) {
+      const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (blk << 5));
+      ag += dot_nvfp4_chunk32(ld_stream_u4(wgr + blk), ld_scale_u16(sgp + blk), x4);
+      au += dot_nvfp4_chunk32(ld_stream_u4(wur + blk), ld_scale_u16(sup + blk), x4);
+    }
+    float g = half_warp_sum(ag) * g_gs;
+    float u = half_warp_sum(au) * u_gs;
+    if (lane == 0) act_h[gid] = __float2half(situ_glu_f32(g, u));
+  } else {
+    int e = gid - N_inter;
+    const uint4* wr = reinterpret_cast<const uint4*>(w_router + (size_t)e * H);
+    float acc = 0.0f;
+    for (int blk = lane; blk < (H >> 3); blk += 16) {
+      uint4 w8 = ld_stream_u4(wr + blk);
+      uint4 x8 = __ldg(reinterpret_cast<const uint4*>(x_h + (blk << 3)));
+      const __nv_bfloat162* wbp = reinterpret_cast<const __nv_bfloat162*>(&w8);
+      const __half2* xbp = reinterpret_cast<const __half2*>(&x8);
+      float2 w0 = __bfloat1622float2(wbp[0]), x0 = __half22float2(xbp[0]);
+      float2 w1 = __bfloat1622float2(wbp[1]), x1 = __half22float2(xbp[1]);
+      float2 w2 = __bfloat1622float2(wbp[2]), x2 = __half22float2(xbp[2]);
+      float2 w3 = __bfloat1622float2(wbp[3]), x3 = __half22float2(xbp[3]);
+      acc = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
+            fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, acc))))))));
+    }
+    float v = half_warp_sum(acc);
+    if (lane == 0) router_logits[e] = v;
+  }
+  pdl_trigger();
+}
+
 // Blackwell Tensor Core (mma.m16n8k16) Grouped NVFP4 MoE w13 (B > 8, 4 warps = 128 threads, 80/16 = 5 EXACT iters!)
 __global__ void __launch_bounds__(128)
 moe_nvfp4_w13_grouped_tc_kernel(
@@ -3192,6 +3363,42 @@ void raon1_moe_mxfp8_b1_fused_shared(
         static_cast<const uint8_t*>(sh_down->data), sh_down->row_scales, static_cast<const __half*>(sh_act_h), y_out);
 }
 
+void raon1_fused_gate_up_situ_router_nvfp4_b1(
+    const llm5090::LinearWeight* wg, const llm5090::LinearWeight* wu,
+    const void* w_router, const float* gate_bias,
+    const void* x_h, void* act_h,
+    float* router_logits, int32_t* topk_ids, float* topk_weights,
+    void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  int total = wg->rows + (w_router ? raon1::NUM_EXPERTS : 0);
+  llm5090::launch_pdl(raon1::fused_gate_up_situ_router_nvfp4_b1_kernel, dim3((total + 7) / 8), 128, s,
+      static_cast<const uint8_t*>(wg->data), static_cast<const uint8_t*>(wg->scales), wg->global_scale,
+      static_cast<const uint8_t*>(wu->data), static_cast<const uint8_t*>(wu->scales), wu->global_scale,
+      static_cast<const __nv_bfloat16*>(w_router),
+      static_cast<const __half*>(x_h), static_cast<__half*>(act_h),
+      router_logits, wg->rows);
+  if (w_router) {
+    llm5090::launch_pdl(raon1::moe_router_top6_kernel, dim3(1), 128, s, router_logits, gate_bias, topk_ids, topk_weights);
+  }
+}
+
+void raon1_moe_nvfp4_b1_fused_shared(
+    const void* w13_data, const uint8_t* w13_scales, const float* w13_gscales,
+    const void* w2_data, const uint8_t* w2_scales, const float* w2_gscales,
+    const llm5090::LinearWeight* sh_down, const void* sh_act_h,
+    const void* x_h, const int32_t* topk_ids, const float* topk_weights,
+    void* inter_h, float* y_out, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  dim3 g1((raon1::MOE_INTER + 15) / 16, raon1::TOP_K);
+  dim3 g2((raon1::H + 7) / 8, 1);
+  llm5090::launch_pdl(raon1::moe_nvfp4_w13_b1_kernel, g1, 128, s,
+      static_cast<const uint8_t*>(w13_data), w13_scales, w13_gscales, static_cast<const __half*>(x_h), topk_ids, static_cast<__half*>(inter_h));
+  llm5090::launch_pdl(raon1::moe_nvfp4_w2_fused_shared_b1_kernel, g2, 128, s,
+      static_cast<const uint8_t*>(w2_data), w2_scales, w2_gscales, static_cast<const __half*>(inter_h), topk_ids, topk_weights,
+      static_cast<const uint8_t*>(sh_down->data), static_cast<const uint8_t*>(sh_down->scales), sh_down->global_scale,
+      static_cast<const __half*>(sh_act_h), y_out);
+}
+
 void raon1_rda_conv1d_silu(
     float* q, float* k, float* v,
     const float* qw, const float* kw, const float* vw,
@@ -3404,12 +3611,14 @@ void raon1_moe_nvfp4(
         int max_act = (B * raon1::TOP_K < raon1::NUM_EXPERTS) ? (B * raon1::TOP_K) : raon1::NUM_EXPERTS;
         llm5090::launch_pdl(raon1::moe_group_tokens_kernel, dim3(1), 128, s,
             topk_ids, B * raon1::TOP_K, exp_offsets, sorted_pairs, y_out, B * raon1::H, 0);
+        // Init y_out from shared_out (1 fast D2D copy, e.g. 80 KB for B=8), then the grouped w2 kernel atomicAdds the routed contributions.
+        cudaMemcpyAsync(y_out, shared_out, (size_t)B * raon1::H * sizeof(float), cudaMemcpyDeviceToDevice, s);
         dim3 g1((raon1::MOE_INTER + 15) / 16, max_act);
         llm5090::launch_pdl(raon1::moe_nvfp4_w13_grouped_kernel, g1, 128, s,
             d13, w13_scales, w13_gscales, xh, exp_offsets, sorted_pairs, ih);
-        dim3 g2(B, (raon1::H + 7) / 8);
-        llm5090::launch_pdl(raon1::moe_nvfp4_w2_sum_add_shared_kernel<true>, g2, 128, s,
-            d2, w2_scales, w2_gscales, ih, topk_ids, topk_weights, shared_out, y_out);
+        dim3 g2((raon1::H + 7) / 8, max_act);
+        llm5090::launch_pdl(raon1::moe_nvfp4_w2_grouped_kernel, g2, 128, s,
+            d2, w2_scales, w2_gscales, ih, topk_weights, exp_offsets, sorted_pairs, y_out);
     } else {
         raon1::moe_group_tokens_kernel<<<1, 128, 0, s>>>(topk_ids, B * raon1::TOP_K, exp_offsets, sorted_pairs, y_out, B * raon1::H, 1);
         dim3 g1(raon1::MOE_INTER / 16, raon1::NUM_EXPERTS);
