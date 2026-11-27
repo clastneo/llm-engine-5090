@@ -858,9 +858,10 @@ fn render_qwen_chatml(
 
         var rbuf: [32]u8 = undefined;
         const role = extract_string_field(mobj, "role", &rbuf) orelse "user";
-        const content = extract_content_text(mobj, scratch);
+        const is_asst = std.mem.eql(u8, role, "assistant");
 
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            const content = extract_content_text(mobj, scratch);
             has_sys = true;
             if (!sys_emitted) {
                 _ = w.put_slice("<|im_start|>system\n");
@@ -876,6 +877,7 @@ fn render_qwen_chatml(
                 has_sys = true;
             }
             if (std.mem.eql(u8, role, "tool")) {
+                const content = extract_content_text(mobj, scratch);
                 _ = w.put_slice("<|im_start|>user\n<tool_response>\n");
                 _ = w.put_slice(content);
                 _ = w.put_slice("\n</tool_response><|im_end|>\n");
@@ -883,8 +885,19 @@ fn render_qwen_chatml(
                 _ = w.put_slice("<|im_start|>");
                 _ = w.put_slice(role);
                 _ = w.put_byte('\n');
+                if (is_asst) {
+                    const rsn = extract_string_field(mobj, "reasoning_content", scratch) orelse
+                        extract_string_field(mobj, "reasoning", scratch) orelse "";
+                    const rsn_t = std.mem.trim(u8, rsn, " \t\r\n");
+                    if (rsn_t.len > 0) {
+                        _ = w.put_slice("<think>\n");
+                        _ = w.put_slice(rsn_t);
+                        _ = w.put_slice("\n</think>\n\n");
+                    }
+                }
+                const content = extract_content_text(mobj, scratch);
                 _ = w.put_slice(content);
-                if (std.mem.eql(u8, role, "assistant")) {
+                if (is_asst) {
                     if (extract_raw_field(mobj, "tool_calls")) |tc_arr| {
                         emit_qwen_tool_calls(w, tc_arr, scratch);
                     }

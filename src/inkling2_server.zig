@@ -935,14 +935,37 @@ fn build_chat_prompt(
 
         const tc_raw_opt = if (is_assistant) extract_raw_field(msg_obj, "tool_calls") else null;
         const has_tool_calls = (tc_raw_opt != null and json_array_has_items(tc_raw_opt.?));
+        var has_reasoning = false;
         var emitted_assistant = false;
+
+        // Preserve prior assistant reasoning_content (official Inkling-2-Mini chat_template.jinja lines 67-69!)
+        // Eliminates multi-turn agentic amnesia / self-check loops AND preserves Prefix KV Cache across tool turns!
+        if (is_assistant) {
+            const rc_opt = extract_raw_field(msg_obj, "reasoning_content") orelse extract_raw_field(msg_obj, "reasoning");
+            if (rc_opt) |rc_raw| {
+                if (rc_raw.len > 0 and rc_raw[0] == '"') {
+                    var rcp: usize = 0;
+                    if (tokenizer_mod.parse_json_string(rc_raw, &rcp, scratch)) |rcs| {
+                        if (rcs.len > 0) {
+                            has_reasoning = true;
+                            emitted_assistant = true;
+                            mm.append_text(tok, sc, out_ids, rtok, true);
+                            if (resolved_name.len > 0) mm.append_text(tok, sc, out_ids, resolved_name, false);
+                            mm.append_text(tok, sc, out_ids, "<|content_thinking|>", true);
+                            mm.append_text(tok, sc, out_ids, rcs, false);
+                            mm.append_text(tok, sc, out_ids, "<|end_message|>", true);
+                        }
+                    }
+                }
+            }
+        }
 
         // Content (string or multimodal array)
         if (extract_raw_field(msg_obj, "content")) |c_raw| {
             if (c_raw.len > 0 and c_raw[0] == '"') {
                 var cp: usize = 0;
                 if (tokenizer_mod.parse_json_string(c_raw, &cp, scratch)) |cs| {
-                    if (cs.len > 0 or !(is_assistant and has_tool_calls)) {
+                    if (cs.len > 0 or !(is_assistant and (has_tool_calls or has_reasoning))) {
                         emitted_assistant = true;
                         mm.append_text(tok, sc, out_ids, rtok, true);
                         if (resolved_name.len > 0) mm.append_text(tok, sc, out_ids, resolved_name, false);

@@ -899,6 +899,12 @@ fn handle_config_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
     }
 
     var target_idx_opt: ?usize = null;
+    // Capture old weight-affecting values before applying changes
+    var old_mode: constants.QuantMode = .fp8;
+    var old_ctx: u32 = 0;
+    var old_embed: bool = false;
+    var old_offload: u32 = 0;
+    var old_ablation: bool = false;
     if (req_model) |m| {
         var i: usize = 0;
         while (i < state.cfg.route_count) : (i += 1) {
@@ -913,6 +919,11 @@ fn handle_config_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
             return;
         }
         var r = &state.cfg.routes[target_idx_opt.?];
+        old_mode = r.mode;
+        old_ctx = r.ctx;
+        old_embed = r.embed_on_host;
+        old_offload = r.offload_layers;
+        old_ablation = r.ablation_enabled;
         if (extract_json_string(body, "mode", &str_buf)) |v| {
             if (std.mem.eql(u8, v, "exact")) r.mode = .exact else if (std.mem.eql(u8, v, "fp8")) r.mode = .fp8;
         }
@@ -970,10 +981,35 @@ fn handle_config_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
 
     if (target_idx_opt) |ti| {
         if (reload_flag) {
-            unload_slot_tracked(state, slots, ti);
-            if (!ensure_slot_loaded(state, slots, ti)) {
-                _ = inkling2_server_mod.send_http(cfd, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"Config saved but model reload failed\"}}");
-                return;
+            // Check if only kv_format/ctx changed (weight-affecting config unchanged)
+            state.lock();
+            const r = &state.cfg.routes[ti];
+            const mode_changed = (r.mode != old_mode);
+            const embed_changed = (r.embed_on_host != old_embed);
+            const offload_changed = (r.offload_layers != old_offload);
+            const ablation_changed = (r.ablation_enabled != old_ablation);
+            const new_kv = r.kv_format;
+            const new_ctx = r.ctx;
+            const new_embed = r.embed_on_host;
+            const arch = r.arch;
+            state.unlock();
+
+            const only_kv_ctx_changed = !mode_changed and !embed_changed and !offload_changed and !ablation_changed;
+            var embed_flip = false;
+            if (arch == .qwen38) {
+                const old_emb = old_embed or (old_ctx > 131072);
+                const new_emb = new_embed or (new_ctx > 131072);
+                embed_flip = (old_emb != new_emb);
+            }
+
+            if (only_kv_ctx_changed and !embed_flip and slots[ti].is_loaded()) {
+                reinit_slot_engine(state, slots, ti, new_kv, new_ctx);
+            } else {
+                unload_slot_tracked(state, slots, ti);
+                if (!ensure_slot_loaded(state, slots, ti)) {
+                    _ = inkling2_server_mod.send_http(cfd, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"Config saved but model reload failed\"}}");
+                    return;
+                }
             }
         }
     }
@@ -1280,7 +1316,8 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
             .swa_kv_format = .bf16,
             .ctx = if (dual) 32768 else 524288,
             .effort = "high",
-            .temperature = 0.7,
+            .temperature = 1.0,
+            .top_k = 0,
             .mtp_k = 7,
             .embed_on_host = dual,
             .offload_layers = if (dual) 5 else 0,
@@ -1712,6 +1749,59 @@ fn resolve_route_profile(state: *RouterState, name: []const u8) ?ResolvedRoute {
     return .{ .idx = idx, .profile = prof };
 }
 
+fn reinit_slot_engine(state: *RouterState, slots: *[max_routes]LoadedSlot, idx: usize, new_kv: constants.KVFormat, new_ctx: u32) void {
+    // Fast weight-keep re-init: re-initialize ONLY the engine in-place, keeping
+    // weights, tokenizer, vision untouched. Used when only kv_format/ctx changed.
+    const t0 = sys.monotonic_ns();
+    state.lock();
+    const r = state.cfg.routes[idx];
+    const rid = r.id;
+    const use_graphs = r.use_graphs;
+    const use_mtp = r.use_mtp;
+    const mtp_k = r.mtp_k;
+    const swa_kv_format = r.swa_kv_format;
+    const effort = r.effort;
+    state.unlock();
+
+    switch (slots[idx]) {
+        .inkling2 => |*ink| {
+            ink.engine.deinit();
+            _ = cuda.le5090_cuda_device_sync();
+            ink.engine.init(&ink.weights, new_ctx, use_graphs, new_kv, swa_kv_format);
+            ink.engine.use_mtp = use_mtp;
+            ink.engine.mtp_k = mtp_k;
+            ink.engine.enable_prefix_cache();
+        },
+        .qwen => |*q| {
+            q.engine.deinit();
+            _ = cuda.le5090_cuda_device_sync();
+            q.engine.init(&q.weights, new_ctx, use_graphs, new_kv);
+            q.engine.use_mtp = use_mtp;
+            q.engine.mtp_k = mtp_k;
+        },
+        .raon1 => |*rn| {
+            const rkv: constants.KVFormat = if (new_kv == .bf16) .bf16 else .fp8;
+            rn.engine.deinit();
+            _ = cuda.le5090_cuda_device_sync();
+            rn.engine.init(&rn.weights, new_ctx, use_graphs, rkv);
+            rn.engine.use_mtp = use_mtp;
+            rn.engine.set_reasoning_effort(effort);
+        },
+        .none => return,
+    }
+
+    const ms = (sys.monotonic_ns() - t0) / 1_000_000;
+    state.lock();
+    state.cfg.routes[idx].kv_format = new_kv;
+    state.cfg.routes[idx].ctx = new_ctx;
+    state.unlock();
+    sync_prefix_stats(state, slots);
+    refresh_vram_metrics(state);
+    sys.print("[router] Fast weight-keep re-init '{s}' -> kv={s}, ctx={d} in {d}ms\n", .{
+        rid, new_kv.name(), new_ctx, ms,
+    });
+}
+
 fn apply_profile_override(state: *RouterState, slots: *[max_routes]LoadedSlot, idx: usize, prof: ProfileOverride) void {
     if (!prof.any()) return;
     state.lock();
@@ -1730,8 +1820,30 @@ fn apply_profile_override(state: *RouterState, slots: *[max_routes]LoadedSlot, i
     }
     const changed = (new_mode != r.mode) or (new_kv != r.kv_format) or (new_ctx != r.ctx);
     const rid = r.id;
+    const old_mode = r.mode;
+    const old_ctx = r.ctx;
+    const embed_on_host = r.embed_on_host;
+    const arch = r.arch;
     state.unlock();
     if (!changed) return;
+
+    // Weight-affecting config check: mode change, or qwen38 embed_on_host flip via ctx threshold
+    const mode_changed = (new_mode != old_mode);
+    var embed_flip = false;
+    if (arch == .qwen38) {
+        const old_emb = embed_on_host or (old_ctx > 131072);
+        const new_emb = embed_on_host or (new_ctx > 131072);
+        embed_flip = (old_emb != new_emb);
+    }
+
+    // Fast weight-keep path: only kv/ctx changed AND weights can be kept
+    if (slots[idx].is_loaded() and !mode_changed and !embed_flip) {
+        reinit_slot_engine(state, slots, idx, new_kv, new_ctx);
+        sys.print("[router] Profile switch '{s}' -> mode={s}, kv={s}, ctx={d} (weight-keep)\n", .{
+            rid, new_mode.name(), new_kv.name(), new_ctx,
+        });
+        return;
+    }
 
     if (slots[idx].is_loaded()) {
         unload_slot_tracked(state, slots, idx);
