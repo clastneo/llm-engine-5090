@@ -4915,12 +4915,19 @@ void ink2_message_gate_norm_f16(
     }
 }
 
+extern "C" void le5090_launch_prefill_gemm_h(const llm5090::LinearWeight* w, const void* x_h, float* y, void* w_f16_scratch, int32_t B, void* stream);
+
 void ink2_linear_h(
     const llm5090::LinearWeight* w, const void* x_h, float* y,
     void* bf16_scratch, void* w_bf16_scratch, int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
     int32_t N = w->rows, K = w->cols;
+
+    if (w->kind == llm5090::WeightKind::FP8 && B >= 32 && w_bf16_scratch != nullptr) {
+        le5090_launch_prefill_gemm_h(w, x_h, y, w_bf16_scratch, B, stream);
+        return;
+    }
 
     if (B <= 8) {
         if (w->kind == llm5090::WeightKind::FP8) {

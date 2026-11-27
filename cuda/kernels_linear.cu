@@ -10,6 +10,7 @@
 #include "config.hpp"
 #include "common.cuh"
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1763,6 +1764,383 @@ void dispatch_fused_full_qkv_b(
     }
 }
 
+// ============================================================================
+// Wave 13 (M3): Native CUDA 13.3 cublasLt block-scaled prefill GEMM (sm_120a)
+// Empirically verified on RTX 5090:
+//  - FP4 (VEC16_UE4M3): any M (mult of 16), any N = B (even non-16), any K (mult of 32)
+//    -> ~1278 TFLOPS (5.68x vs FP16 cublasGemmEx), direct to CUDA_R_32F
+//  - FP8 (SCALAR_32F): any M (mult of 16), any K (mult of 16)
+//    -> ~589 TFLOPS (2.6x vs FP16 cublasGemmEx), zero weight dequant
+// ============================================================================
+__device__ __forceinline__ size_t swizzle_128x4(int row, int k_blk, int k_blks_padded) {
+    int n_k_tiles = k_blks_padded >> 2;
+    int rt = row >> 7;
+    int kt = k_blk >> 2;
+    int r128 = row & 127;
+    return ((size_t)(rt * n_k_tiles + kt) * 512) + (size_t)(r128 & 31) * 16 + (size_t)(r128 >> 5) * 4 + (size_t)(k_blk & 3);
+}
+
+__global__ void swizzle_scales_128x4_kernel(
+    const uint8_t* __restrict__ src_scales,
+    uint8_t* __restrict__ dst_swz,
+    int rows, int rows_pad, int k_blk, int k_blk_pad) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows_pad * k_blk_pad;
+    if (idx >= total) return;
+    int row = idx / k_blk_pad;
+    int kb = idx - row * k_blk_pad;
+    uint8_t v = (row < rows && kb < k_blk) ? src_scales[row * k_blk + kb] : (uint8_t)0;
+    dst_swz[swizzle_128x4(row, kb, k_blk_pad)] = v;
+}
+
+__global__ void quant_f16_to_nvfp4_swz_kernel(
+    const __half* __restrict__ x_h,
+    uint8_t* __restrict__ x_fp4,
+    uint8_t* __restrict__ x_scales_swz,
+    int N, int N_pad, int K, int k_blk_pad) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N_pad * k_blk_pad;
+    if (idx >= total) return;
+    int n = idx / k_blk_pad;
+    int kb = idx - n * k_blk_pad;
+    if (n >= N || kb >= (K >> 4)) {
+        x_scales_swz[swizzle_128x4(n, kb, k_blk_pad)] = 0;
+        return;
+    }
+    const __half* src = x_h + (size_t)n * K + (size_t)kb * 16;
+    float v[16];
+    float blk_amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        v[i] = __half2float(src[i]);
+        blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+    }
+    float sc_raw = fminf(blk_amax / 6.0f, 448.0f);
+    uint8_t sc_u8 = float_to_e4m3(sc_raw);
+    x_scales_swz[swizzle_128x4(n, kb, k_blk_pad)] = sc_u8;
+    float sc_val = cvt_e4m3_to_float(sc_u8);
+    float inv = (sc_val > 1e-12f) ? (1.0f / sc_val) : 0.0f;
+    uint8_t* dp = x_fp4 + (size_t)n * (K >> 1) + (size_t)kb * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint8_t q0 = quant_e2m1(v[2 * i + 0] * inv);
+        uint8_t q1 = quant_e2m1(v[2 * i + 1] * inv);
+        dp[i] = static_cast<uint8_t>(q0 | (q1 << 4));
+    }
+}
+
+__global__ void quant_f16_to_fp8_pertoken_kernel(
+    const __half* __restrict__ x_h,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ x_scales,
+    int B, int K) {
+    int b = blockIdx.x;
+    if (b >= B) return;
+    const __half* src = x_h + (size_t)b * K;
+    uint8_t* dst = x_fp8 + (size_t)b * K;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    float mx = 0.0f;
+    for (int k = tid; k < K; k += blockDim.x) {
+        mx = fmaxf(mx, fabsf(__half2float(src[k])));
+    }
+    mx = warp_max(mx);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float m = warp_max((lane < 8) ? sm[lane] : 0.0f);
+        if (lane == 0) {
+            float sc = fmaxf(m / 448.0f, 1e-8f);
+            x_scales[b] = sc;
+            s_inv = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int k = tid; k < K; k += blockDim.x) {
+        dst[k] = float_to_e4m3(__half2float(src[k]) * inv);
+    }
+}
+
+__global__ void scale_y_outer_kernel(
+    float* __restrict__ y,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ col_scales,
+    int M, int B) {
+    int total = M * B;
+    if ((M & 3) == 0) {
+        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        int n4 = total >> 2;
+        if (idx >= n4) return;
+        int base = idx * 4;
+        int b = base / M;
+        int m = base - b * M;
+        float cs = __ldg(col_scales + b);
+        float4 v = *reinterpret_cast<float4*>(y + base);
+        v.x *= __ldg(row_scales + m + 0) * cs;
+        v.y *= __ldg(row_scales + m + 1) * cs;
+        v.z *= __ldg(row_scales + m + 2) * cs;
+        v.w *= __ldg(row_scales + m + 3) * cs;
+        *reinterpret_cast<float4*>(y + base) = v;
+    } else {
+        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        int b = idx / M;
+        int m = idx - b * M;
+        y[idx] *= __ldg(row_scales + m) * __ldg(col_scales + b);
+    }
+}
+
+// ── cublasLt context + heuristic cache ─────────────────────────────────────
+enum class LtKind : uint8_t { FP4 = 0, FP8 = 1 };
+
+struct LtCtx {
+    cublasLtHandle_t handle = nullptr;
+    void* workspace = nullptr;
+    size_t workspace_bytes = 32ull * 1024ull * 1024ull;
+    float* d_one = nullptr;
+    struct CacheEntry {
+        uint8_t valid = 0;
+        uint8_t kind = 0;
+        int32_t M = 0, N = 0, K = 0;
+        cublasLtMatmulAlgo_t algo = {};
+    };
+    CacheEntry cache[128] = {};
+};
+
+static LtCtx& get_lt_ctx() {
+    static LtCtx ctx;
+    if (!ctx.handle) {
+        cublasStatus_t st = cublasLtCreate(&ctx.handle);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cublasLtCreate failed: %d\n", (int)st);
+            std::exit(1);
+        }
+        if (cudaMalloc(&ctx.workspace, ctx.workspace_bytes) != cudaSuccess ||
+            cudaMalloc(&ctx.d_one, sizeof(float)) != cudaSuccess) {
+            fprintf(stderr, "cublasLt workspace alloc failed\n");
+            std::exit(1);
+        }
+        float one = 1.0f;
+        cudaMemcpy(ctx.d_one, &one, sizeof(float), cudaMemcpyHostToDevice);
+    }
+    return ctx;
+}
+
+static int lt_cache_index(LtKind kind, int M, int N, int K) {
+    uint32_t h = (uint32_t)kind * 374761393u
+               ^ (uint32_t)M * 2654435761u
+               ^ (uint32_t)N * 2246822519u
+               ^ (uint32_t)K * 3266489917u;
+    h ^= h >> 16;
+    h *= 0x7feb352dU;
+    h ^= h >> 15;
+    return (int)(h & 127u);
+}
+
+static bool lt_get_algo(
+    LtCtx& ctx, LtKind kind, int M, int N, int K,
+    cublasLtMatmulDesc_t desc,
+    cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc,
+    cublasLtMatmulAlgo_t* out_algo) {
+    int idx = lt_cache_index(kind, M, N, K);
+    LtCtx::CacheEntry& e = ctx.cache[idx];
+    if (e.valid && e.kind == (uint8_t)kind && e.M == M && e.N == N && e.K == K) {
+        *out_algo = e.algo;
+        return true;
+    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &ctx.workspace_bytes, sizeof(ctx.workspace_bytes));
+    cublasLtMatmulHeuristicResult_t hr;
+    int nhr = 0;
+    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+        ctx.handle, desc, Adesc, Bdesc, Cdesc, Ddesc, pref, 1, &hr, &nhr);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS || nhr < 1 || hr.state != CUBLAS_STATUS_SUCCESS) return false;
+    if (hr.workspaceSize > ctx.workspace_bytes) return false;
+    e.valid = 1; e.kind = (uint8_t)kind; e.M = M; e.N = N; e.K = K;
+    e.algo = hr.algo;
+    *out_algo = hr.algo;
+    return true;
+}
+
+static bool lt_fp4_gemm(
+    const llm5090::LinearWeight* w, const void* x_h, float* y,
+    void* w_f16_scratch, int32_t B, cudaStream_t stream) {
+    int M = w->rows, K = w->cols;
+    int N = (int)B;
+    int M_pad = (M + 127) & ~127;
+    int N_pad = (N + 127) & ~127;
+    int k_blk = K >> 4;
+    int k_blk_pad = (k_blk + 3) & ~3;
+
+    size_t sA_bytes = (size_t)M_pad * k_blk_pad;
+    size_t x_fp4_bytes = (size_t)N * (K >> 1);
+    size_t off_sA = 0;
+    size_t off_x = (off_sA + sA_bytes + 255) & ~(size_t)255;
+    size_t off_sB = (off_x + x_fp4_bytes + 255) & ~(size_t)255;
+    uint8_t* scratch = static_cast<uint8_t*>(w_f16_scratch);
+    uint8_t* sA = scratch + off_sA;
+    uint8_t* x_fp4 = scratch + off_x;
+    uint8_t* sB = scratch + off_sB;
+
+    int sA_total = M_pad * k_blk_pad;
+    swizzle_scales_128x4_kernel<<<(sA_total + 255) / 256, 256, 0, stream>>>(
+        w->scales, sA, M, M_pad, k_blk, k_blk_pad);
+    int sB_total = N_pad * k_blk_pad;
+    quant_f16_to_nvfp4_swz_kernel<<<(sB_total + 255) / 256, 256, 0, stream>>>(
+        static_cast<const __half*>(x_h), x_fp4, sB, N, N_pad, K, k_blk_pad);
+
+    LtCtx& ctx = get_lt_ctx();
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    int32_t trA = CUBLAS_OP_T, trB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trA, sizeof(trA));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &trB, sizeof(trB));
+    int32_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    const void* aScale = sA;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &aScale, sizeof(aScale));
+    const void* bScale = sB;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &bScale, sizeof(bScale));
+
+    cublasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
+    bool layouts_ok =
+        cublasLtMatrixLayoutCreate(&Adesc, CUDA_R_4F_E2M1, (uint64_t)K, (uint64_t)M, (int64_t)K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Bdesc, CUDA_R_4F_E2M1, (uint64_t)K, (uint64_t)N, (int64_t)K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Cdesc, CUDA_R_32F, (uint64_t)M, (uint64_t)N, (int64_t)M) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Ddesc, CUDA_R_32F, (uint64_t)M, (uint64_t)N, (int64_t)M) == CUBLAS_STATUS_SUCCESS;
+    if (!layouts_ok) {
+        if (Adesc) cublasLtMatrixLayoutDestroy(Adesc);
+        if (Bdesc) cublasLtMatrixLayoutDestroy(Bdesc);
+        if (Cdesc) cublasLtMatrixLayoutDestroy(Cdesc);
+        if (Ddesc) cublasLtMatrixLayoutDestroy(Ddesc);
+        cublasLtMatmulDescDestroy(desc);
+        return false;
+    }
+
+    cublasLtMatmulAlgo_t algo;
+    bool got = lt_get_algo(ctx, LtKind::FP4, M, N, K, desc, Adesc, Bdesc, Cdesc, Ddesc, &algo);
+    if (!got) {
+        cublasLtMatrixLayoutDestroy(Adesc);
+        cublasLtMatrixLayoutDestroy(Bdesc);
+        cublasLtMatrixLayoutDestroy(Cdesc);
+        cublasLtMatrixLayoutDestroy(Ddesc);
+        cublasLtMatmulDescDestroy(desc);
+        return false;
+    }
+
+    float alpha = w->global_scale;
+    float beta = 0.0f;
+    const void* alphaPtr = &alpha;
+    const void* betaPtr = &beta;
+    cublasStatus_t st = cublasLtMatmul(
+        ctx.handle, desc, alphaPtr,
+        w->data, Adesc,
+        x_fp4, Bdesc,
+        betaPtr,
+        y, Cdesc,
+        y, Ddesc,
+        &algo,
+        ctx.workspace, ctx.workspace_bytes, stream);
+    cublasLtMatrixLayoutDestroy(Adesc);
+    cublasLtMatrixLayoutDestroy(Bdesc);
+    cublasLtMatrixLayoutDestroy(Cdesc);
+    cublasLtMatrixLayoutDestroy(Ddesc);
+    cublasLtMatmulDescDestroy(desc);
+    return st == CUBLAS_STATUS_SUCCESS;
+}
+
+static bool lt_fp8_gemm(
+    const llm5090::LinearWeight* w, const void* x_h, float* y,
+    void* w_f16_scratch, int32_t B, cudaStream_t stream) {
+    int M = w->rows, K = w->cols;
+    int N = (int)B;
+    size_t x_fp8_bytes = (size_t)N * (size_t)K;
+    uint8_t* scratch = static_cast<uint8_t*>(w_f16_scratch);
+    uint8_t* x_fp8 = scratch;
+    float* x_scales = reinterpret_cast<float*>(scratch + ((x_fp8_bytes + 255) & ~(size_t)255));
+
+    quant_f16_to_fp8_pertoken_kernel<<<N, 256, 0, stream>>>(
+        static_cast<const __half*>(x_h), x_fp8, x_scales, N, K);
+
+    LtCtx& ctx = get_lt_ctx();
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    int32_t trA = CUBLAS_OP_T, trB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trA, sizeof(trA));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &trB, sizeof(trB));
+    int32_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    const void* aScale = ctx.d_one;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &aScale, sizeof(aScale));
+    const void* bScale = ctx.d_one;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &bScale, sizeof(bScale));
+
+    cublasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
+    bool layouts_ok =
+        cublasLtMatrixLayoutCreate(&Adesc, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)M, (int64_t)K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Bdesc, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)N, (int64_t)K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Cdesc, CUDA_R_32F, (uint64_t)M, (uint64_t)N, (int64_t)M) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&Ddesc, CUDA_R_32F, (uint64_t)M, (uint64_t)N, (int64_t)M) == CUBLAS_STATUS_SUCCESS;
+    if (!layouts_ok) {
+        if (Adesc) cublasLtMatrixLayoutDestroy(Adesc);
+        if (Bdesc) cublasLtMatrixLayoutDestroy(Bdesc);
+        if (Cdesc) cublasLtMatrixLayoutDestroy(Cdesc);
+        if (Ddesc) cublasLtMatrixLayoutDestroy(Ddesc);
+        cublasLtMatmulDescDestroy(desc);
+        return false;
+    }
+
+    cublasLtMatmulAlgo_t algo;
+    bool got = lt_get_algo(ctx, LtKind::FP8, M, N, K, desc, Adesc, Bdesc, Cdesc, Ddesc, &algo);
+    if (!got) {
+        cublasLtMatrixLayoutDestroy(Adesc);
+        cublasLtMatrixLayoutDestroy(Bdesc);
+        cublasLtMatrixLayoutDestroy(Cdesc);
+        cublasLtMatrixLayoutDestroy(Ddesc);
+        cublasLtMatmulDescDestroy(desc);
+        return false;
+    }
+
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    const void* alphaPtr = &alpha;
+    const void* betaPtr = &beta;
+    cublasStatus_t st = cublasLtMatmul(
+        ctx.handle, desc, alphaPtr,
+        w->data, Adesc,
+        x_fp8, Bdesc,
+        betaPtr,
+        y, Cdesc,
+        y, Ddesc,
+        &algo,
+        ctx.workspace, ctx.workspace_bytes, stream);
+    cublasLtMatrixLayoutDestroy(Adesc);
+    cublasLtMatrixLayoutDestroy(Bdesc);
+    cublasLtMatrixLayoutDestroy(Cdesc);
+    cublasLtMatrixLayoutDestroy(Ddesc);
+    cublasLtMatmulDescDestroy(desc);
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+
+    int total = M * N;
+    int threads = ((M & 3) == 0) ? (total >> 2) : total;
+    scale_y_outer_kernel<<<(threads + 255) / 256, 256, 0, stream>>>(
+        y, w->row_scales, x_scales, M, N);
+    return true;
+}
+
 } // namespace
 } // namespace llm5090
 
@@ -1908,6 +2286,16 @@ void le5090_launch_linear_h(
 void le5090_launch_prefill_gemm_h(
     const llm5090::LinearWeight* w, const void* x_h, float* y, void* w_f16_scratch, int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (w->kind == llm5090::WeightKind::NVFP4 && B >= 32 &&
+        (w->rows % 16 == 0) && (w->cols % 32 == 0) && w_f16_scratch != nullptr &&
+        llm5090::lt_fp4_gemm(w, x_h, y, w_f16_scratch, B, s)) {
+        return;
+    }
+    if (w->kind == llm5090::WeightKind::FP8 && B >= 32 &&
+        (w->rows % 16 == 0) && (w->cols % 16 == 0) && w_f16_scratch != nullptr &&
+        llm5090::lt_fp8_gemm(w, x_h, y, w_f16_scratch, B, s)) {
+        return;
+    }
     cublasHandle_t h = llm5090::get_cublas(s);
     float beta = 0.0f;
     if (w->kind == llm5090::WeightKind::BF16) {

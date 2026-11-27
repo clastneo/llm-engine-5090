@@ -3215,6 +3215,10 @@ void raon1_linear_h(
         }
         return;
     }
+    if (w->kind == llm5090::WeightKind::FP8 && B >= 32 && w_bf16_scratch != nullptr) {
+        le5090_launch_prefill_gemm_h(w, x_h, y, w_bf16_scratch, B, stream);
+        return;
+    }
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
     int N = w->rows, K = w->cols;
