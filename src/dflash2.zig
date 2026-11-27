@@ -171,6 +171,7 @@ pub const DFlash2Runtime = struct {
     d_stage1_val: ?[*]f32 = null, // FP32 [7 * 64 * 16]
     d_stage1_idx: ?[*]i32 = null, // I32 [7 * 64 * 16]
     d_drafts: ?[*]i32 = null, // I32 [8]
+    d_mask_embed: ?*anyopaque = null, // BF16 [H] GPU-resident mask_token_id row (M4-B; 10 KB Qwen / 5 KB Raon / 4.6 KB Inkling)
 
     pub fn deinit(self: *DFlash2Runtime) void {
         if (self.h_pred_cb) |p| _ = cuda.le5090_cuda_free_host(p);
@@ -236,6 +237,7 @@ pub const DFlash2Runtime = struct {
         total += align256(@as(u64, num_drafts) * sel_rank * 4); // d_sel_proj
         total += align256(@as(u64, num_drafts) * topk_chunks * sel_topk * 4) * 2; // d_stage1_val/idx
         total += align256(@as(u64, block_size) * 4); // d_drafts
+        total += align256(H * 2); // d_mask_embed (GPU-resident mask row, zero PCIe per draft step!)
 
         // Pre-flight VRAM check
         var free_b: usize = 0;
@@ -321,6 +323,7 @@ pub const DFlash2Runtime = struct {
         self.d_stage1_val = self.arena.alloc_many(f32, @intCast(@as(u64, num_drafts) * topk_chunks * sel_topk));
         self.d_stage1_idx = self.arena.alloc_many(i32, @intCast(@as(u64, num_drafts) * topk_chunks * sel_topk));
         self.d_drafts = self.arena.alloc_many(i32, block_size);
+        self.d_mask_embed = self.arena.alloc_raw(H * 2);
 
         sys.check(self.arena.used == self.arena.cap);
         _ = cuda.le5090_cuda_device_sync();
@@ -489,6 +492,18 @@ pub const DFlash2Runtime = struct {
         }
     }
 
+    /// M4-B: One-shot D2D copy of the `mask_token_id` embedding row into the GPU-resident
+    /// `d_mask_embed`, so every DFlash2 draft step reads 7/8 noise rows from L2/VRAM
+    /// instead of repeated PCIe host-pinned reads of the embed table!
+    /// Works for both GPU VRAM embeds and CUDA mapped pinned host pointers!
+    pub fn cache_mask_embed(self: *const DFlash2Runtime, embed_bf16: *const anyopaque, stream: ?*anyopaque) void {
+        if (!self.active or self.d_mask_embed == null) return;
+        const row_bytes: usize = @as(usize, self.spec.hidden_size) * 2;
+        const off: usize = @as(usize, @intCast(self.spec.mask_token_id)) * row_bytes;
+        const src: *const anyopaque = @ptrFromInt(@intFromPtr(embed_bf16) + off);
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(self.d_mask_embed.?, src, row_bytes, stream));
+    }
+
     /// Runs the 5-layer DFlash2 forward pass on the 8-token noise block `[anchor, mask x 7]`
     /// and writes final normalized hidden states for positions `1..7` into `d_norm_h + H*2` (FP16)
     /// and `d_sel_proj` ([7, 256] FP32). Caller then runs target `lm_head` on those 7 hidden states
@@ -506,7 +521,7 @@ pub const DFlash2Runtime = struct {
         const CP: i32 = @intCast(self.spec.conv_proj_dim());
         const B: i32 = @intCast(block_size);
 
-        cuda.dflash2_embed_noise(embed_bf16, d_anchor, self.spec.mask_token_id, self.d_h.?, H, B, self.spec.input_scale, stream);
+        cuda.dflash2_embed_noise(embed_bf16, d_anchor, self.spec.mask_token_id, self.d_mask_embed, self.d_h.?, H, B, self.spec.input_scale, stream);
 
         var l: u32 = 0;
         while (l < num_layers) : (l += 1) {

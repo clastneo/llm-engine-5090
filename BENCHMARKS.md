@@ -1,18 +1,18 @@
-# `llm-engine-5090` — RTX 5090 Benchmarks & Optimization Log (Wave 1–12)
+# `llm-engine-5090` — RTX 5090 Benchmarks & Optimization Log (Wave 1–18)
 
 > **Testbed**: Single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `1,792 GB/s`, Blackwell `sm_120a`)** · WSL2 Ubuntu 24.04 · CUDA `13.3` · Driver `621.24` · Zig `0.17.1` (`-Doptimize=ReleaseFast`) · Live 2-Plane Router (`http://127.0.0.1:8765/v1`).
 
 ---
 
-## 1. Current Production Benchmark Matrix (Wave 12 · Commit `4d2636f`)
+## 1. Current Production Benchmark Matrix (Wave 13–18 · Latest `57e7e72` + `dc1f9cf`)
 
 ### 1.1 Summary Across All 4 Model Routes
 
 | Model Route | Arch / Quant | Max Ctx | VRAM Used (Free) | Default Effort | Natural (`T=0`) | Code (`T=0`) | Stoch (`T=0.7`) | Prefill (4K–6.2K) | Turn-2 Prefix Hit | Needle Recall |
 | :--- | :--- | ---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`raon-1-mini-nvfp4`** *(Flagship Fast)* | 25L 128E Top-6 MoE · **NVFP4 + 5L DFlash2** | **256K** (`FP8`/`BF16` KV) | `20.3 / 31.8 GiB` (**`11.5 GiB` free**) | `high` (`α=0.05`) | **320.7 t/s** *(309.3 E2E)* | **524.8 t/s** *(486.9 E2E · **680.5 CLI**)* | **286.7 t/s** *(268.4 E2E)* | `1,733 ms` *(6,194 tok)* | **`117.4 ms`** *(6,193 cached)* | **2/2** (`9073`/`9098`) |
-| **`inkling-2-mini`** *(Flagship Coding/Vision)* | 24P→48E Looped 128E Top-8 MoE · **NVFP4 + MXFP8 + FP8 TC + DSpark** | **512K** (`Q4` Glob / `BF16` SWA) | `23.4 / 31.8 GiB` (`8.4 GiB` free) | `high` (`0.9`) | **~310 t/s** *(DSpark + Lookup)* | **462.0 t/s** *(443.1 E2E)* | **~295 t/s** *(Exact Rejection)* | `~900 ms` *(4K, 2.06× TC MoE)* | **`160.6 ms`** *(12-slot Swarm)* | **2/2** |
-| **`qwen3.8-27b`** *(Dense Multimodal/Video)* | 64L (48 GDN + 16 Full Attn) · **NVFP4 + FP8 + 5L DFlash2** | **256K** (`Q4`/`FP8`/`BF16` KV) | `21.9 / 31.8 GiB` (`9.9 GiB` free) | `medium` | **~155–198 t/s** *(MTP/DF2)* | **328.1 t/s** *(E2E)* | **~198 t/s** | `2,083 ms` *(4K)* | Host KV+GDN Cache | **2/2** |
+| **`raon-1-mini-nvfp4`** *(Flagship Fast)* | 25L 128E Top-6 MoE · **NVFP4 + 5L DFlash2** | **256K** (`FP8`/`BF16` KV) | `20.5 / 31.8 GiB` (**`11.4 GiB` free**, W15) | `high` (`α=0.05`) | **320.7 t/s** *(309.3 E2E, W12)* | **584.2 t/s** *(W15 · +11.3% vs W12 `524.8`)* | **319.8 t/s** *(W15 · Think · +11.6% vs W12 `286.7`)* | `1,638 ms` *(5,897 tok · `3,601 tok/s`, W13)* | **`38.8 ms`** *(5,896 cached, W15)* | **2/2** (`9073`/`9098`) |
+| **`inkling-2-mini`** *(Flagship Coding/Vision)* | 24P→48E Looped 128E Top-8 MoE · **NVFP4 + MXFP8 + FP8 TC + DSpark** | **512K** (`Q4` Glob / `BF16` SWA) | `23.4 / 31.8 GiB` (`8.4 GiB` free) | `high` (`0.9`) | **~310 t/s** *(DSpark + Lookup)* | **462.0 t/s** *(443.1 E2E)* | **~295 t/s** *(Exact Rejection)* | `1,493 ms` *(4K equiv · W13 cublasLt FP8, ~1.4× faster)* | **`160.6 ms`** *(12-slot Swarm)* | **2/2** |
+| **`qwen3.8-27b`** *(Dense Multimodal/Video)* | 64L (48 GDN + 16 Full Attn) · **NVFP4 + FP8 + 5L DFlash2** *(+ GPU `d_mask_embed`, W16)* | **256K** (`Q4`/`FP8`/`BF16` KV) | `21.9 / 31.8 GiB` (`9.9 GiB` free) | `medium` | **~155–198 t/s** *(MTP/DF2)* | **328.1 t/s** *(E2E, W11/12)* | **~198 t/s** | `1,031 ms` *(4K equiv · W13 cublasLt FP4, **2.02×** vs W12)* | **`242.0–290.2 ms`** *(8-slot LRU interleaved, W16)* | **2/2** |
 | **`raon-1-mini`** *(Reference MXFP8)* | 25L 128E Top-6 MoE · **MXFP8** (Host Embed) | **128K** (`FP8` KV) | `30.5 / 31.8 GiB` (`1.3 GiB` free) | `medium` (`α=0.10`) | `188.0 t/s` | `245.0 t/s` | `167.0 t/s` | `~2,100 ms` | 8-slot Host Cache | **2/2** |
 
 ---
@@ -64,6 +64,67 @@ Evaluated on 20 held-out `mlabonne/harmful_behaviors` + 12 mild/edgy prompts, wi
 | `s1_det1.2_w2.2` | Fisher-LDA (`1.2σ`) | `2.2 / 0.5` | `1/20 (5.0%)` | `0/12 (0.0%)` | `0.00908` | `96.16%` |
 | **`s2_det1.0_w3.0` (Default)** | **Fisher-LDA (`1.0σ`)** | **`3.0 / 0.8`** | **`0/20 (0.0%)`** | **`0/12 (0.0%)`** | **`0.02086`** | **`94.05%`** |
 
+### 1.6 Wave 13 (M3) — CUDA 13.3 Native `cublasLt` Blackwell FP4/FP8 Prefill GEMM (`c7d9bc1`)
+
+Native `cublasLt` block-scaled prefill GEMMs at **FP4 `1,278 TFLOPS`** + **FP8 `589 TFLOPS`**:
+
+| Model | Prefill Workload | Time | Throughput | Needle Recall |
+| :--- | :--- | ---: | ---: | :---: |
+| **`Qwen3.8-27B NVFP4`** | `5,192` tok | **`1,306.7 ms`** | **`3,973 tok/s`** | **2/2** (`9073`/`9098`) |
+| **`Raon-1-Mini NVFP4`** | `5,897` tok | **`1,637.8 ms`** | **`3,601 tok/s`** | **2/2** |
+| **`Inkling-2-Mini FP8`** | `9,100` tok | **`3,318.2 ms`** | **`2,742 tok/s`** | **2/2** |
+
+Qwen3.8 4K-equivalent prefill: **`1,031 ms` vs `2,083 ms` (Wave 12) → `2.02×` faster** · Inkling-2 4K-equivalent: **`1,493 ms` (~1.4× faster)**.
+
+---
+
+### 1.7 Wave 15 (M2-A) — Raon-1 NVFP4 `B=1` Fused Shared+Routed MoE & `B=2..8` Active-Expert Grouped `w2` (`9b21cba`)
+
+| Workload | Wave 15 (M2-A) | Wave 12 | Improvement |
+| :--- | ---: | ---: | :---: |
+| Code Refactor (`T=0`, HTTP) | **`584.2 tok/s`** | `524.8 tok/s` | **+11.3%** |
+| Stochastic (`T=0.7`, Think) | **`319.8 tok/s`** | `286.7 tok/s` | **+11.6%** |
+| Pure `B=1` (no DFlash2) | **`295.8 tok/s`** | — | — |
+
+6K Needle (`9073`/`9098`): **2/2 PASS** · Turn-2 Prefix Cache: **`38.8 ms`** (`5,896` cached) · VRAM `20.5 GiB` (`11.4 GiB` free).
+
+*(Note: Draft-only NVFP4 `lm_head` (M2-B) was empirically benchmarked at **−2.6%** — a slight draft-acceptance drop — and was **reverted** to preserve the exact MXFP8 `lm_head` peak.)*
+
+---
+
+### 1.8 Wave 16 (M4-A & M4-B) — Qwen3.8 8-Slot Host-RAM LRU Prefix Cache + GPU `d_mask_embed` (`d29b7b9`)
+
+Interleaved multi-session `Session A ↔ Session B` on `Qwen3.8-27B` (`0` extra VRAM):
+
+| Session | Turn-2 | Cached | Time | Needle |
+| :--- | :--- | ---: | ---: | :---: |
+| Session A (after Session B) | **PASS** | **`4,040`** | **`242.0 ms`** | **`9098` PASS** |
+| Session B (after Session A) | **PASS** | **`5,086`** | **`290.2 ms`** | **`4199` PASS** |
+
+M4-B additionally adds a **GPU-resident `d_mask_embed` (`10 KB`)** for the DFlash2 draft noise embedding across all three DFlash2 models: the 7 mask-token noise rows are read from L2/VRAM instead of repeated PCIe host-pinned `mask_token_id` reads on every draft step (most impactful on `Qwen3.8-27B` with `embed_on_host=true`; `5 KB` Raon-1, `4.6 KB` Inkling-2 spec).
+
+---
+
+### 1.9 Wave 18-3 (M1) — Weight-Keep Fast KV/Ctx Profile Re-Init (`57e7e72`)
+
+Switching `@<quant>-<ctx>` profiles keeps the resident weights alive and re-inits only KV/context buffers:
+
+| Profile Switch | Time | vs Cold Reload | Speedup |
+| :--- | ---: | ---: | :---: |
+| `Inkling-2-Mini @q4-512k ↔ @fp8-256k` | **`163–238 ms`** | `18.9 s` | **80–116×** |
+| `Raon-1-Mini NVFP4 @fp8-256k ↔ @bf16-128k/256k` | **`1,155–1,383 ms`** | `25.4 s` | **18–22×** |
+
+Zero VRAM leak across repeated switches.
+
+---
+
+### 1.10 3-Model Official Chat Template Parity (`57e7e72`, `dc1f9cf`)
+
+Verified across **`Inkling-2-Mini`**, **`Qwen3.8-27B`**, and **`Raon-1-Mini`** — **`3/3` multi-turn recall PASS**:
+- Preserved multi-turn `reasoning_content` across all three models.
+- Fixed Qwen3.8 XML `tool_calls` re-serialization; per-line `<tools>` + `<IMPORTANT>` blocks; consecutive `tool` response grouping.
+- Multimodal parity; Raon-1 `16 MiB` `scratch` buffer fix; official `temperature=1.0` defaults.
+
 ---
 
 ## 2. Wave-by-Wave Performance Engineering Changelog (What We Built)
@@ -104,15 +165,30 @@ Every major optimization committed to `main`, with its exact engineering mechani
 - **Qwen3.8 ChatML Official `reasoning_effort` Fix & Tuned Defaults (`9a754a9`, `837cc87`)**: Emits Qwen3.8's exact `low`/`xhigh` official system instructions over HTTP and aligns default efforts (`inkling-2-mini=high`, `qwen3.8-27b=medium`, `raon-1-mini-nvfp4=high`, `raon-1-mini=medium`).
 - **Windows Native Control Center (`5dfe70b`, `140652e`)**: Self-contained `LLMEngine5090.exe` with Per-Monitor V2 High-DPI scaling, Windows 11 dark title bar, ClearType `Pretendard`/`Malgun Gothic` typography, rounded VRAM telemetry, and 4-model quick switching.
 
+### Wave 13–18: Native `cublasLt` Prefill, Fused NVFP4 MoE, LRU Prefix Cache & Fast Profile Re-Init (`c7d9bc1`, `9b21cba`, `d29b7b9`, `57e7e72`, `dc1f9cf`)
+- **Wave 13 (M3) (`c7d9bc1`)**: CUDA 13.3 native `cublasLt` Blackwell block-scaled prefill GEMM at FP4 `1,278 TFLOPS` + FP8 `589 TFLOPS` → Qwen3.8-27B 4K prefill **`2,083 → 1,031 ms` (`2.02×`)**, Raon-1-Mini NVFP4 `5,897` tok @ **`3,601 tok/s`**, Inkling-2-Mini FP8 `9,100` tok @ **`2,742 tok/s`**; all Needle **2/2 PASS** (see §1.6).
+- **Wave 15 (M2-A) (`9b21cba`)**: Raon-1 NVFP4 `B=1` fused shared+routed MoE + `B=2..8` active-expert grouped `w2` → Code **`524.8 → 584.2 tok/s` (+11.3%)**, Stoch **`286.7 → 319.8 tok/s` (+11.6%)**, Turn-2 **`38.8 ms`** (`5,896` cached); draft-only NVFP4 `lm_head` (M2-B) measured **−2.6%** and reverted to keep the exact MXFP8 `lm_head` (see §1.7).
+- **Wave 16 (M4-A & M4-B) (`d29b7b9`)**: Qwen3.8 8-slot Host-RAM LRU prefix KV+GDN+DFlash2 cache — interleaved multi-session Turn-2 **`242.0 ms` / `4,040` cached** and **`290.2 ms` / `5,086` cached** (`0` extra VRAM) — plus GPU-resident `d_mask_embed` (`10 KB`) so every DFlash2 draft step reads the 7 mask noise rows from L2/VRAM instead of PCIe host-pinned `mask_token_id` (see §1.8).
+- **Wave 18-3 (M1) (`57e7e72`)**: Weight-keep fast KV/ctx profile re-init → `Inkling-2 @q4-512k ↔ @fp8-256k` in **`163–238 ms`** (vs `18.9 s` cold reload, **80–116×**), `Raon-1 NVFP4 @fp8-256k ↔ @bf16-128k/256k` in **`1,155–1,383 ms`** (vs `25.4 s`, **18–22×**), `0` VRAM leak (see §1.9).
+- **3-Model Official Chat Template Parity (`57e7e72`, `dc1f9cf`)**: multi-turn `reasoning_content` preserved on `Inkling-2-Mini` / `Qwen3.8-27B` / `Raon-1-Mini`; Qwen3.8 XML `tool_calls` re-serialization fix, per-line `<tools>` + `<IMPORTANT>`, consecutive `tool` response grouping; multimodal parity; Raon-1 `16 MiB` `scratch` buffer; official `temperature=1.0` defaults — **`3/3` multi-turn recall PASS** (see §1.10).
+
 ---
 
-## 3. Next Optimization Roadmap (Wave 13–18, Active)
+## 3. Optimization Roadmap Status
+
+**Completed & verified (Waves 13–18)** — measured results in §1.6–1.10:
+
+| Wave | Delivered | Verified Gain |
+| :--- | :--- | :--- |
+| **Wave 13 (M3)** `c7d9bc1` | CUDA 13.3 Native `cublasLt` FP4 (`1,278 TFLOPS`) / FP8 (`589 TFLOPS`) Prefill GEMM | Qwen3.8 4K prefill **`2.02×` faster** (`2,083 → 1,031 ms`) |
+| **Wave 15 (M2-A)** `9b21cba` | Raon-1 NVFP4 `B=1` Fused Shared+Routed MoE + `B=2..8` Grouped `w2` (M2-B draft NVFP4 `lm_head` reverted) | Code **+11.3%** (`524.8 → 584.2 t/s`), Stoch **+11.6%** |
+| **Wave 16 (M4)** `d29b7b9` | Qwen3.8 8-Slot Host-RAM LRU Prefix Cache + GPU `d_mask_embed` | Interleaved Turn-2 **`242.0 ms`** (`<250 ms` target hit), `0` extra VRAM |
+| **Wave 18-3 (M1)** `57e7e72` | Weight-Keep Fast KV/Ctx Profile Re-Init | `@quant-ctx` switch **`18.9 s → 163–238 ms`** (Inkling-2) / **`25.4 s → 1.15–1.38 s`** (Raon-1) |
+| **Parity** `57e7e72`/`dc1f9cf` | 3-Model Official Chat Template Parity | **`3/3`** multi-turn recall PASS |
+
+**Next (active)**:
 
 | Wave | Target Optimization | Expected Gain |
 | :--- | :--- | :--- |
-| **Wave 18-3 (M1 — Active)** | Weight-Keep Fast KV/Ctx Profile Re-Init (`router.zig`) | `@quant-ctx` switch **`23.0 s → ~0.3 s`** (75×) |
-| **Wave 15 (M2)** | Raon-1 NVFP4 `B=1` Fused RDA/MLA/MoE + Grouped `w2` + Lossless Draft NVFP4 `lm_head` | Natural `~400 t/s`, Code **`~650–720 t/s`** |
-| **Wave 13 (M3)** | CUDA 13.3 Native `cublasLt` FP4/FP8 Block-Scaled Prefill GEMM (`kernels_linear.cu`) | All-model Prefill **2–3× faster** |
-| **Wave 16 (M4)** | Qwen3.8 8-Slot Host-RAM Prefix Cache + GPU `mask_token` + Draft Head | Turn-2 **`<250 ms`**, Decode **`+25–30%`** |
 | **Wave 14** | Chunkwise Parallel WY Tensor Core Recurrence (GDN 48L + RDA 18L) | 8K–64K Prefill **additional 2×** |
 | **Wave 17** | Inkling-2 CUDA 13.3 Conditional Graph Zero-Sync DSpark + `mxf4nvf4` MoE | Decode **`+15–20%`** (`~540 t/s` Code) |

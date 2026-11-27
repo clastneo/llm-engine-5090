@@ -61,19 +61,29 @@ capture_feat_f16_kernel(
 }
 
 // 2. Build noise block embeddings [anchor_tok, mask_id, ..., mask_id] directly on GPU
+//    M4-B: `mask_embed_bf16` is an optional GPU-resident copy of the mask-token row [H]
+//    (DFlash2Runtime::d_mask_embed); keeps 7/8 noise rows in L2/VRAM (zero PCIe!)
+//    instead of repeatedly reading the (possibly host-pinned) embed table on every draft step.
 __global__ void __launch_bounds__(256)
 embed_noise_kernel(
     const __nv_bfloat16* __restrict__ embed_bf16,
     const int32_t* __restrict__ d_anchor,
     int32_t mask_token_id,
+    const __nv_bfloat16* __restrict__ mask_embed_bf16,
     float* __restrict__ out_f32,
     int H,
     float scale) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int b = blockIdx.y;
     if (c >= H) return;
-    int32_t tok = (b == 0) ? (*d_anchor) : mask_token_id;
-    float v = __bfloat162float(embed_bf16[(size_t)tok * H + c]) * scale;
+    float v;
+    if (b == 0) {
+        v = __bfloat162float(embed_bf16[(size_t)(*d_anchor) * H + c]) * scale;
+    } else if (mask_embed_bf16 != nullptr) {
+        v = __bfloat162float(mask_embed_bf16[c]) * scale;
+    } else {
+        v = __bfloat162float(embed_bf16[(size_t)mask_token_id * H + c]) * scale;
+    }
     out_f32[(size_t)b * H + c] = v;
 }
 
@@ -615,10 +625,12 @@ void dflash2_capture_feat_f16(
 
 void dflash2_embed_noise(
     const void* embed_bf16, const int32_t* d_anchor, int32_t mask_token_id,
+    const void* mask_embed_bf16,
     float* out_f32, int32_t H, int32_t B_noise, float scale, void* stream) {
     dim3 g((H + 255) / 256, B_noise);
     df2::embed_noise_kernel<<<g, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const __nv_bfloat16*>(embed_bf16), d_anchor, mask_token_id, out_f32, H, scale);
+        static_cast<const __nv_bfloat16*>(embed_bf16), d_anchor, mask_token_id,
+        static_cast<const __nv_bfloat16*>(mask_embed_bf16), out_f32, H, scale);
 }
 
 void dflash2_rmsnorm(

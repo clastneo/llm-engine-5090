@@ -1185,6 +1185,7 @@ pub extern "c" fn dflash2_embed_noise(
     embed_bf16: *const anyopaque,
     d_anchor: *const i32,
     mask_token_id: i32,
+    mask_embed_bf16: ?*const anyopaque, // M4-B: optional GPU-resident mask-token row [H] (null = read from embed table)
     out_f32: [*]f32,
     H: i32,
     B_noise: i32,

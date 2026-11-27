@@ -2,11 +2,11 @@
 
 A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine, multi-model internal router, and Windows desktop control center tailored for **NVIDIA RTX 5090 (32 GiB VRAM)** — supporting **three flagship reasoning architectures (4 model routes)** in a single auto-detecting binary:
 
-1. **`Raon-1-Mini NVFP4` & `MXFP8`** (`Raon1MiniForCausalLM`, KRAFTON): 25-layer 4-stream `Raon_mHC` + 18L Raon Delta Attention + 7L NoPE Gated Absorbed MLA + 128-Expert Top-6 MoE. Official **NVFP4 (`256K` full native context, `20.3 GiB` VRAM / `11.5 GiB` free)** with **Adaptive 1-Graph Fused 5-Layer Blackwell DFlash2** hits **`320.7 tok/s` Natural**, **`524.8 tok/s` HTTP Code (`680.5 tok/s` CLI)**, and **`117.4 ms`** 6.2K Turn-2 Prefix Cache recall.
-2. **`Inkling-2-Mini`** (`Inkling2LoopForConditionalGeneration`, Thinking Machines): 24-physical → **48-effective Looped 128-Expert Top-8 MoE** (NVFP4 `L0..19` + MXFP8 TC `L20..23`) with **512K Hybrid SWA-BF16 / Global-Q4 KV**, **DSpark 3L NVFP4 Drafter + Exact Leviathan/Chen Rejection Sampling + SuffixDecoding (`462.0 tok/s` Code / `~310 tok/s` Natural)**, **12-Slot Swarm Host-RAM Prefix Cache (`160.6 ms` Turn-2)**, **23-layer ViT Vision (`0 VRAM` standby)**, and **48-visit Runtime Fisher-LDA Ablation**.
-3. **`Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`, NVIDIA/Qwen): 64-layer hybrid 48L Gated DeltaNet + 16L Full Gated Attention dense NVFP4+FP8 model with **256K Q4/FP8/BF16 KV**, **5L Blackwell DFlash2 + cuBLAS TC Commit + Native MTP (`328.1 tok/s` Code E2E)**, **384-CTA 2-Sync GDN & 24× Tiled Flash Prefill (`2,083 ms` 4K)**, **27-layer ViT Image & Video (`0 VRAM` standby)**, and **Runtime Fisher-LDA Ablation**.
+1. **`Raon-1-Mini NVFP4` & `MXFP8`** (`Raon1MiniForCausalLM`, KRAFTON): 25-layer 4-stream `Raon_mHC` + 18L Raon Delta Attention + 7L NoPE Gated Absorbed MLA + 128-Expert Top-6 MoE. Official **NVFP4 (`256K` full native context, `20.5 GiB` VRAM / `11.4 GiB` free)** with **Adaptive 1-Graph Fused 5-Layer Blackwell DFlash2** hits **`320.7 tok/s` Natural**, **`584.2 tok/s` HTTP Code (Wave 15, +11.3% vs Wave 12)**, and **`38.8 ms`** 6K Turn-2 Prefix Cache recall (`5,896` cached).
+2. **`Inkling-2-Mini`** (`Inkling2LoopForConditionalGeneration`, Thinking Machines): 24-physical → **48-effective Looped 128-Expert Top-8 MoE** (NVFP4 `L0..19` + MXFP8 TC `L20..23`) with **512K Hybrid SWA-BF16 / Global-Q4 KV**, **DSpark 3L NVFP4 Drafter + Exact Leviathan/Chen Rejection Sampling + SuffixDecoding (`462.0 tok/s` Code / `~310 tok/s` Natural)**, **cublasLt FP8 Prefill (`1,493 ms` 4K equiv, Wave 13)**, **12-Slot Swarm Host-RAM Prefix Cache (`160.6 ms` Turn-2)**, **23-layer ViT Vision (`0 VRAM` standby)**, and **48-visit Runtime Fisher-LDA Ablation**.
+3. **`Qwen3.8-27B`** (`Qwen3_5ForConditionalGeneration`, NVIDIA/Qwen): 64-layer hybrid 48L Gated DeltaNet + 16L Full Gated Attention dense NVFP4+FP8 model with **256K Q4/FP8/BF16 KV**, **5L Blackwell DFlash2 (GPU `d_mask_embed`) + cuBLAS TC Commit + Native MTP (`328.1 tok/s` Code E2E)**, **CUDA 13.3 cublasLt FP4 Prefill (`1,031 ms` 4K equiv, Wave 13, `2.02×` vs Wave 12) + 384-CTA 2-Sync GDN**, **8-Slot Host-RAM LRU Prefix Cache (interleaved Turn-2 `242.0 ms` / `4,040` cached, Wave 16)**, **27-layer ViT Image & Video (`0 VRAM` standby)**, and **Runtime Fisher-LDA Ablation**.
 
-> Full Wave 1–12 benchmark tables, ablation metrics, and kernel-by-kernel optimization logs live in **[BENCHMARKS.md](BENCHMARKS.md)**.
+> Full Wave 1–18 benchmark tables, ablation metrics, and kernel-by-kernel optimization logs live in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ---
 
@@ -19,7 +19,7 @@ A standalone, clean-room **Blackwell (`sm_120a`) CUDA + Zig** inference engine, 
   - **Exclusive Max-Speed Hot-Swap OR Dual-Model Co-Residency (`--co-resident`)**: Run full-speed exclusive hot-swap or keep `Inkling-2-Mini` + `Qwen3.8-27B` resident simultaneously via async PCIe double-buffered layer offload (`--offload-layers`).
   - **Swarm-Ready Scheduling & Zero RAM Bloat**: Model-affinity scheduling with anti-starvation aging, disconnected-client pruning, pre-flight VRAM guard, idle auto-unload, and `POSIX_FADV_DONTNEED` page-cache reclamation.
 - **Unified 5-Layer Blackwell DFlash2 Speculative Engine (`cuda/kernels_dflash2.cu`, `src/dflash2.zig`)**:
-  - Shared clean-room FP8 block-diffusion drafter (`0.61 GiB` VRAM) powering both `Qwen3.8-27B` and `Raon-1-Mini NVFP4`: Fused FP8 Gate/Up SwiGLU TC, Fused FP8 QKV TC, 0-VRAM mapped host codebooks for the bilinear rank-256 `CandidateSelector` (`<25 µs`), cuBLAS TC prefill commit, CUDA-graphed commit, and Adaptive 1-Graph Fused Draft+Verify (`B=8`) with automatic `B=1` cooldown on low-acceptance prose.
+  - Shared clean-room FP8 block-diffusion drafter (`0.61 GiB` VRAM) powering both `Qwen3.8-27B` and `Raon-1-Mini NVFP4`: Fused FP8 Gate/Up SwiGLU TC, Fused FP8 QKV TC, 0-VRAM mapped host codebooks for the bilinear rank-256 `CandidateSelector` (`<25 µs`), cuBLAS TC prefill commit, CUDA-graphed commit, and Adaptive 1-Graph Fused Draft+Verify (`B=8`) with automatic `B=1` cooldown on low-acceptance prose. **GPU-resident `d_mask_embed` (Wave 16, `10 KB`)** serves the 7 mask-token noise rows from L2/VRAM — zero repeated PCIe host-pinned `mask_token_id` reads per draft step (works with GPU or host-pinned embeds).
 - **Native Windows 11 Desktop Control Center (`deploy/windows/LLMEngine5090.cs`)**:
   - Self-contained `LLMEngine5090.exe` + `LLMEngine5090-Setup.exe` with Per-Monitor V2 High-DPI rendering, Windows 11 dark title bar, ClearType typography, live VRAM bar, 4-model quick switch, system tray, and OpenCode/T3 Code preset ([deploy/opencode-clastneo.jsonc](deploy/opencode-clastneo.jsonc)).
 - **Runtime-Gated Fisher-LDA Directional Ablation (`--ablation`)**:
@@ -91,12 +91,12 @@ Auto-discovers all installed models under `/opt/models/` (`inkling-2-mini`, `qwe
 
 | Model Route | Ctx / KV | Live VRAM | Natural (`T=0`) | Code (`T=0`) | Stoch (`T=0.7`) | Prefill | Turn-2 Cache |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`raon-1-mini-nvfp4`** *(NVFP4 + 5L DFlash2)* | **256K** `FP8` | `20.3 GiB` (**11.5G free**) | **320.7 t/s** | **524.8 t/s** *(680.5 CLI)* | **286.7 t/s** | `1,733 ms` *(6.2K)* | **`117.4 ms`** |
-| **`inkling-2-mini`** *(NVFP4+MXFP8 + DSpark)* | **512K** `Q4`/`BF16` | `23.4 GiB` (`8.4G free`) | **~310 t/s** | **462.0 t/s** *(443.1 E2E)* | **~295 t/s** | `~900 ms` *(4K)* | **`160.6 ms`** |
-| **`qwen3.8-27b`** *(NVFP4 + 5L DFlash2)* | **256K** `Q4` | `21.9 GiB` (`9.9G free`) | **~155–198 t/s** | **328.1 t/s** *(E2E)* | **~198 t/s** | `2,083 ms` *(4K)* | Host KV+GDN |
+| **`raon-1-mini-nvfp4`** *(NVFP4 + 5L DFlash2)* | **256K** `FP8` | `20.5 GiB` (**11.4G free**, W15) | **320.7 t/s** | **584.2 t/s** *(W15, +11.3%)* | **319.8 t/s** *(W15)* | `1,638 ms` *(5.9K · W13)* | **`38.8 ms`** *(5,896 cached · W15)* |
+| **`inkling-2-mini`** *(NVFP4+MXFP8 + DSpark)* | **512K** `Q4`/`BF16` | `23.4 GiB` (`8.4G free`) | **~310 t/s** | **462.0 t/s** *(443.1 E2E)* | **~295 t/s** | `1,493 ms` *(4K equiv · W13)* | **`160.6 ms`** |
+| **`qwen3.8-27b`** *(NVFP4 + 5L DFlash2 + `d_mask_embed`)* | **256K** `Q4` | `21.9 GiB` (`9.9G free`) | **~155–198 t/s** | **328.1 t/s** *(E2E)* | **~198 t/s** | `1,031 ms` *(4K equiv · W13)* | **`242.0–290.2 ms`** *(8-slot LRU · W16)* |
 | **`raon-1-mini`** *(MXFP8 Reference)* | **128K** `FP8` | `30.5 GiB` (`1.3G free`) | `188.0 t/s` | `245.0 t/s` | `167.0 t/s` | `~2,100 ms` | 8-slot Host |
 
-See **[BENCHMARKS.md](BENCHMARKS.md)** for full A/B progressions across Waves 1–12, ablation KLD tables, and the Wave 13–18 optimization roadmap.
+See **[BENCHMARKS.md](BENCHMARKS.md)** for full A/B progressions across Waves 1–18, ablation KLD tables, and the Wave 13–18 verification results.
 
 ---
 

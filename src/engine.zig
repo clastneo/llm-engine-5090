@@ -526,6 +526,14 @@ pub const Qwen38Engine = struct {
         self.h_history = sys.alloc_zeroed(i32, hist_cap);
         self.suffix_idx = QwenSuffixIndex.init(hist_cap);
 
+        // Auto-load 5L DFlash2 when no layer offload; M4-B: cache the GPU-resident d_mask_embed right after load
+        // (restored: M4-A dropped this call during the 8-slot LRU prefix cache refactor)
+        if (weights.offload_layers == 0) {
+            if (self.dflash2.load("/opt/models/qwen38-27b-dflash2", dflash2_mod.qwen38_spec)) {
+                self.dflash2.cache_mask_embed(weights.embed.?, self.stream); // M4-B: GPU-resident mask row (zero PCIe per draft step)
+            }
+        }
+
         self.reset();
         sys.print(
             "[qwen38-engine] Ready: ctx={d}, kv={s}, runtime_vram={d:.2} GiB, graphs={s}, mtp={s}, dflash2={s}\n",

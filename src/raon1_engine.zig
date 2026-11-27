@@ -336,6 +336,7 @@ pub const Raon1Engine = struct {
         // Auto-load 5L DFlash2 on 4-bit NVFP4 (unless LLM5090_NO_RAON_DFLASH2=1); opt-in on 8-bit MXFP8 via LLM5090_RAON_DFLASH2=1.
         if ((w.is_nvfp4 and std.c.getenv("LLM5090_NO_RAON_DFLASH2") == null) or std.c.getenv("LLM5090_RAON_DFLASH2") != null) {
             _ = self.dflash2.load("/opt/models/raon-1-mini-dflash2", dflash2_mod.raon1_spec);
+            if (self.dflash2.active) self.dflash2.cache_mask_embed(w.embed.?, self.stream); // M4-B: GPU-resident mask row (zero PCIe per draft step)
         }
 
         self.reset();
