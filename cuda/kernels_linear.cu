@@ -1266,19 +1266,33 @@ __global__ void dequant_nvfp4_to_f16_kernel(
     const uint8_t* __restrict__ w_data,
     const uint8_t* __restrict__ w_scales,
     __half* __restrict__ out_f16,
-    size_t total_blocks) {
-    size_t bidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (bidx >= total_blocks) return;
-    uint2 w8 = __ldg(reinterpret_cast<const uint2*>(w_data) + bidx);
-    __half2 hsc = __float2half2_rn(cvt_e4m3_to_float(__ldg(w_scales + bidx)));
-    __half2 h[8];
-    cvt_e2m1x8_to_half2x4(w8.x, h[0], h[1], h[2], h[3]);
-    cvt_e2m1x8_to_half2x4(w8.y, h[4], h[5], h[6], h[7]);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = __hmul2(h[i], hsc);
-    uint4* dst4 = reinterpret_cast<uint4*>(out_f16 + bidx * 16);
-    dst4[0] = *reinterpret_cast<const uint4*>(&h[0]);
-    dst4[1] = *reinterpret_cast<const uint4*>(&h[4]);
+    size_t total_pairs) {
+    size_t pidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (pidx >= total_pairs) return;
+    uint4 w16 = ld_stream_u4(reinterpret_cast<const uint4*>(w_data) + pidx);
+    __half2 sc2 = cvt_e4m3x2_to_half2(ld_scale_u16(reinterpret_cast<const uint16_t*>(w_scales) + pidx));
+    __half2 hsc0 = __low2half2(sc2);
+    __half2 hsc1 = __high2half2(sc2);
+    __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+    uint4* dst4 = reinterpret_cast<uint4*>(out_f16 + (pidx << 5));
+
+    cvt_e2m1x8_to_half2x4(w16.x, h0, h1, h2, h3);
+    cvt_e2m1x8_to_half2x4(w16.y, h4, h5, h6, h7);
+    h0 = __hmul2(h0, hsc0); h1 = __hmul2(h1, hsc0); h2 = __hmul2(h2, hsc0); h3 = __hmul2(h3, hsc0);
+    h4 = __hmul2(h4, hsc0); h5 = __hmul2(h5, hsc0); h6 = __hmul2(h6, hsc0); h7 = __hmul2(h7, hsc0);
+    dst4[0] = make_uint4(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                         *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+    dst4[1] = make_uint4(*reinterpret_cast<uint32_t*>(&h4), *reinterpret_cast<uint32_t*>(&h5),
+                         *reinterpret_cast<uint32_t*>(&h6), *reinterpret_cast<uint32_t*>(&h7));
+
+    cvt_e2m1x8_to_half2x4(w16.z, h0, h1, h2, h3);
+    cvt_e2m1x8_to_half2x4(w16.w, h4, h5, h6, h7);
+    h0 = __hmul2(h0, hsc1); h1 = __hmul2(h1, hsc1); h2 = __hmul2(h2, hsc1); h3 = __hmul2(h3, hsc1);
+    h4 = __hmul2(h4, hsc1); h5 = __hmul2(h5, hsc1); h6 = __hmul2(h6, hsc1); h7 = __hmul2(h7, hsc1);
+    dst4[2] = make_uint4(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                         *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+    dst4[3] = make_uint4(*reinterpret_cast<uint32_t*>(&h4), *reinterpret_cast<uint32_t*>(&h5),
+                         *reinterpret_cast<uint32_t*>(&h6), *reinterpret_cast<uint32_t*>(&h7));
 }
 
 __global__ void dequant_fp8_to_f16_kernel(
@@ -1286,14 +1300,28 @@ __global__ void dequant_fp8_to_f16_kernel(
     const float* __restrict__ row_scales,
     __half* __restrict__ out_f16,
     int N, int K) {
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = (size_t)N * (K >> 1);
-    if (idx >= total) return;
-    int row = (int)(idx / (K >> 1));
+    int row = blockIdx.x;
+    int k16 = blockIdx.y * blockDim.x + threadIdx.x;
+    int n_vec16 = K >> 4;
+    if (row >= N || k16 >= n_vec16) return;
     float sc = __ldg(row_scales + row);
-    uint16_t raw2 = __ldg(reinterpret_cast<const uint16_t*>(w_data) + idx);
-    float2 f = __half22float2(cvt_e4m3x2_to_half2(raw2));
-    reinterpret_cast<__half2*>(out_f16)[idx] = __floats2half2_rn(f.x * sc, f.y * sc);
+    uint4 w16 = ld_stream_u4(reinterpret_cast<const uint4*>(w_data + (size_t)row * K) + k16);
+    auto conv2 = [&](uint16_t raw2) -> uint32_t {
+        float2 f = __half22float2(cvt_e4m3x2_to_half2(raw2));
+        __half2 h = __floats2half2_rn(f.x * sc, f.y * sc);
+        return *reinterpret_cast<uint32_t*>(&h);
+    };
+    uint4* dst4 = reinterpret_cast<uint4*>(out_f16 + (size_t)row * K + (k16 << 4));
+    dst4[0] = make_uint4(
+        conv2(static_cast<uint16_t>(w16.x & 0xFFFFu)),
+        conv2(static_cast<uint16_t>(w16.x >> 16)),
+        conv2(static_cast<uint16_t>(w16.y & 0xFFFFu)),
+        conv2(static_cast<uint16_t>(w16.y >> 16)));
+    dst4[1] = make_uint4(
+        conv2(static_cast<uint16_t>(w16.z & 0xFFFFu)),
+        conv2(static_cast<uint16_t>(w16.z >> 16)),
+        conv2(static_cast<uint16_t>(w16.w & 0xFFFFu)),
+        conv2(static_cast<uint16_t>(w16.w >> 16)));
 }
 
 __global__ void f16_to_bf16_kernel(
@@ -1762,12 +1790,12 @@ void le5090_launch_prefill_gemm_h(
 
     __half* wf16 = static_cast<__half*>(w_f16_scratch);
     if (w->kind == llm5090::WeightKind::NVFP4) {
-        size_t total_blocks = (size_t)w->rows * (w->cols >> 4);
-        llm5090::dequant_nvfp4_to_f16_kernel<<<(int)((total_blocks + 255) / 256), 256, 0, s>>>(
-            static_cast<const uint8_t*>(w->data), w->scales, wf16, total_blocks);
+        size_t total_pairs = (size_t)w->rows * (w->cols >> 5);
+        llm5090::dequant_nvfp4_to_f16_kernel<<<(int)((total_pairs + 255) / 256), 256, 0, s>>>(
+            static_cast<const uint8_t*>(w->data), w->scales, wf16, total_pairs);
     } else {
-        size_t total_pairs = (size_t)w->rows * (w->cols >> 1);
-        llm5090::dequant_fp8_to_f16_kernel<<<(int)((total_pairs + 255) / 256), 256, 0, s>>>(
+        dim3 g_fp8(w->rows, ((w->cols >> 4) + 255) / 256);
+        llm5090::dequant_fp8_to_f16_kernel<<<g_fp8, 256, 0, s>>>(
             static_cast<const uint8_t*>(w->data), w->row_scales, wf16, w->rows, w->cols);
     }
     float alpha = (w->kind == llm5090::WeightKind::NVFP4) ? w->global_scale : 1.0f;

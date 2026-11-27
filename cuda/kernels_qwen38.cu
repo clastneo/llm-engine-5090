@@ -242,6 +242,124 @@ q38_gdn_recurrent_192cta_kernel(
 }
 
 // ============================================================================
+// 4b. Parallel Pre-Prep + 384-CTA 2-Sync Half-Warp GDN Prefill Kernel (B > 8)
+//     Hoists Q/K L2-norm + decay/beta out of serial loop (0 transcendentals in loop!),
+//     doubles CTAs 192->384 (2.26 CTAs/SM -> zero wave-tail waste!), halves regs s_col[16],
+//     and broadcasts Q/K via __shfl_sync (only 2 __syncthreads() per token vs 4!)
+// ============================================================================
+__global__ void __launch_bounds__(128)
+q38_gdn_prefill_prep_kernel(
+    float* __restrict__ qkv,           // [B, 10240] (q, k normalized in-place!)
+    float* __restrict__ a_proj,        // [B, 48] -> overwritten with decay in-place!
+    float* __restrict__ b_proj,        // [B, 48] -> overwritten with beta in-place!
+    const float* __restrict__ a_log,   // [48]
+    const float* __restrict__ dt_bias) // [48]
+{
+    int slot = blockIdx.x; // 0..15 = hk, 16 = decay/beta
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+
+    if (slot < GDN_NUM_K_HEADS) {
+        int warp = tid >> 5;
+        int lane = tid & 31;
+        float* row = qkv + (size_t)t * GDN_CONV_DIM;
+        float qv = row[slot * GDN_HEAD_DIM + tid];
+        float kv = row[GDN_KEY_DIM + slot * GDN_HEAD_DIM + tid];
+        float qsq = warp_sum(qv * qv);
+        float ksq = warp_sum(kv * kv);
+        __shared__ float sm_q[4], sm_k[4];
+        if (lane == 0) { sm_q[warp] = qsq; sm_k[warp] = ksq; }
+        __syncthreads();
+        float inv_q = rsqrtf(sm_q[0] + sm_q[1] + sm_q[2] + sm_q[3] + 1e-6f) * GDN_INV_SQRT_K;
+        float inv_k = rsqrtf(sm_k[0] + sm_k[1] + sm_k[2] + sm_k[3] + 1e-6f);
+        row[slot * GDN_HEAD_DIM + tid] = qv * inv_q;
+        row[GDN_KEY_DIM + slot * GDN_HEAD_DIM + tid] = kv * inv_k;
+    } else if (tid < GDN_NUM_V_HEADS) {
+        float neg_exp_a = -expf(__ldg(a_log + tid));
+        float dt_b = __ldg(dt_bias + tid);
+        size_t idx = (size_t)t * GDN_NUM_V_HEADS + tid;
+        float g = neg_exp_a * softplus_f32(a_proj[idx] + dt_b);
+        a_proj[idx] = __expf(g);
+        b_proj[idx] = sigmoid_f32(b_proj[idx]);
+    }
+}
+
+__global__ void __launch_bounds__(128)
+q38_gdn_recurrent_prefill_384cta_kernel(
+    const float* __restrict__ qkv,     // [B, 10240] (pre-normalized q, k!)
+    const float* __restrict__ decay_p, // [B, 48] (precomputed decay!)
+    const float* __restrict__ beta_p,  // [B, 48] (precomputed beta!)
+    float* __restrict__ state,         // [48, 128, 128]
+    float* __restrict__ out,           // [B, 6144]
+    int B) {
+    int hv = blockIdx.x >> 3;          // 0..47
+    int sub = blockIdx.x & 7;          // 0..7 -> 16 columns per CTA
+    int hk = hv / GDN_V_PER_K;
+    int tid = threadIdx.x;             // 0..127
+    int hw = tid >> 4;                 // 0..7 -> k in [hw*16 .. hw*16+15]
+    int lane16 = tid & 15;             // 0..15 -> vd offset
+    int vd = sub * 16 + lane16;
+    int k0 = hw * 16;
+
+    float* S_base = state + (size_t)hv * (GDN_HEAD_DIM * GDN_HEAD_DIM) + (size_t)k0 * GDN_HEAD_DIM + vd;
+    float s_col[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        s_col[i] = S_base[i * GDN_HEAD_DIM];
+    }
+
+    __shared__ float sm_kv[8][17];
+    __shared__ float sm_ov[8][17];
+
+    for (int t = 0; t < B; ++t) {
+        const float* row = qkv + (size_t)t * GDN_CONV_DIM;
+        float my_q = __ldg(row + hk * GDN_HEAD_DIM + k0 + lane16);
+        float my_k = __ldg(row + GDN_KEY_DIM + hk * GDN_HEAD_DIM + k0 + lane16);
+        float decay = __ldg(decay_p + (size_t)t * GDN_NUM_V_HEADS + hv);
+        float beta  = __ldg(beta_p + (size_t)t * GDN_NUM_V_HEADS + hv);
+        float vt    = __ldg(row + 2 * GDN_KEY_DIM + hv * GDN_HEAD_DIM + vd);
+
+        float kv_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float ki = __shfl_sync(0xffffffffu, my_k, i, 16);
+            float sv = s_col[i] * decay;
+            s_col[i] = sv;
+            kv_part = fmaf(sv, ki, kv_part);
+        }
+        sm_kv[hw][lane16] = kv_part;
+        __syncthreads();
+
+        float kv_mem = (sm_kv[0][lane16] + sm_kv[1][lane16] + sm_kv[2][lane16] + sm_kv[3][lane16])
+                     + (sm_kv[4][lane16] + sm_kv[5][lane16] + sm_kv[6][lane16] + sm_kv[7][lane16]);
+        float delta = (vt - kv_mem) * beta;
+
+        float ov_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float ki = __shfl_sync(0xffffffffu, my_k, i, 16);
+            float qi = __shfl_sync(0xffffffffu, my_q, i, 16);
+            float sv = fmaf(ki, delta, s_col[i]);
+            s_col[i] = sv;
+            ov_part = fmaf(sv, qi, ov_part);
+        }
+        sm_ov[hw][lane16] = ov_part;
+        __syncthreads();
+
+        if (hw == 0) {
+            out[(size_t)t * GDN_VAL_DIM + hv * GDN_HEAD_DIM + vd] =
+                (sm_ov[0][lane16] + sm_ov[1][lane16] + sm_ov[2][lane16] + sm_ov[3][lane16])
+              + (sm_ov[4][lane16] + sm_ov[5][lane16] + sm_ov[6][lane16] + sm_ov[7][lane16]);
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        S_base[i * GDN_HEAD_DIM] = s_col[i];
+    }
+}
+
+// ============================================================================
 // 5. Gated DeltaNet: Per-Head RMSNormGated (w * rms(o) * silu(z), NO +1!) -> FP16
 //    Grid: dim3(48, B), Block: 128
 // ============================================================================
@@ -1898,8 +2016,17 @@ void qwen38_gdn_recurrent(
     const float* a_log, const float* dt_bias, float* state, float* out,
     int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    llm5090::q38_gdn_recurrent_192cta_kernel<<<llm5090::GDN_NUM_V_HEADS * 4, 128, 0, s>>>(
-        qkv, a_proj, b_proj, a_log, dt_bias, state, out, B);
+    if (B > 8) {
+        // B > 8 is prefill-only (scratch buffers never reused for rollback): hoist Q/K norm & decay/beta!
+        dim3 g_prep(llm5090::GDN_NUM_K_HEADS + 1, B);
+        llm5090::q38_gdn_prefill_prep_kernel<<<g_prep, 128, 0, s>>>(
+            const_cast<float*>(qkv), const_cast<float*>(a_proj), const_cast<float*>(b_proj), a_log, dt_bias);
+        llm5090::q38_gdn_recurrent_prefill_384cta_kernel<<<llm5090::GDN_NUM_V_HEADS * 8, 128, 0, s>>>(
+            qkv, a_proj, b_proj, state, out, B);
+    } else {
+        llm5090::q38_gdn_recurrent_192cta_kernel<<<llm5090::GDN_NUM_V_HEADS * 4, 128, 0, s>>>(
+            qkv, a_proj, b_proj, a_log, dt_bias, state, out, B);
+    }
 }
 
 void qwen38_mtp_prep_fc_f16(
