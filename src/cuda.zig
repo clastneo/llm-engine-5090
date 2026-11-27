@@ -1113,3 +1113,121 @@ pub extern "c" fn raon1_lm_head_sample(
     batch_size: i32,
     stream: ?*anyopaque,
 ) void;
+
+// --- Unified DFlash2 Block-Diffusion Drafter Kernels ---
+pub extern "c" fn dflash2_capture_feat_f16(
+    src_f32: [*]const f32,
+    dst_h: *anyopaque,
+    B: i32,
+    n_slots: i32,
+    slot_idx: i32,
+    feat_dim: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_embed_noise(
+    embed_bf16: *const anyopaque,
+    d_anchor: *const i32,
+    mask_token_id: i32,
+    out_f32: [*]f32,
+    H: i32,
+    B_noise: i32,
+    scale: f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_rmsnorm(
+    x: [*]const f32,
+    w_bf16: *const anyopaque,
+    out_f32: ?[*]f32,
+    out_h: ?*anyopaque,
+    H: i32,
+    B: i32,
+    eps: f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_bf16_linear_h(
+    w_bf16: *const anyopaque,
+    x_h: *const anyopaque,
+    y: [*]f32,
+    N: i32,
+    K: i32,
+    B: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_grouped_dyn_conv(
+    in_f32: [*]const f32,
+    dyn_f32: [*]const f32,
+    base_bf16: *const anyopaque,
+    res_f32: ?[*]f32,
+    out_h: ?*anyopaque,
+    H: i32,
+    B: i32,
+    side: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_ctx_kv_store(
+    k_in: [*]const f32,
+    v_in: [*]const f32,
+    k_norm_w: *const anyopaque,
+    k_ring: *anyopaque,
+    v_ring: *anyopaque,
+    NKV: i32,
+    N_ctx: i32,
+    base_pos: i32,
+    d_pos: ?*const i32,
+    eps: f32,
+    rope_theta: f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_noise_qkv_prep(
+    q_in: [*]const f32,
+    k_in: [*]const f32,
+    v_in: [*]const f32,
+    q_norm_w: *const anyopaque,
+    k_norm_w: *const anyopaque,
+    q_out: [*]f32,
+    k_noise: *anyopaque,
+    v_noise: *anyopaque,
+    NH: i32,
+    NKV: i32,
+    B_noise: i32,
+    d_pos: *const i32,
+    eps: f32,
+    rope_theta: f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_swa_attn(
+    q_in: [*]const f32,
+    k_ring: *const anyopaque,
+    v_ring: *const anyopaque,
+    k_noise: *const anyopaque,
+    v_noise: *const anyopaque,
+    out_h: *anyopaque,
+    NH: i32,
+    NKV: i32,
+    B_noise: i32,
+    d_pos: *const i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_swiglu_f16(
+    gate: [*]const f32,
+    up: [*]const f32,
+    out_h: *anyopaque,
+    n: usize,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn dflash2_select_candidates(
+    logits: [*]const f32,
+    proj_h: [*]const f32,
+    pred_cb: *const anyopaque,
+    succ_cb: *const anyopaque,
+    d_anchor: *const i32,
+    stage1_val: [*]f32,
+    stage1_idx: [*]i32,
+    d_drafts: [*]i32,
+    V_valid: i32,
+    V_stride: i32,
+    n_draft: i32,
+    pre_softcap: f32,
+    post_softcap: f32,
+    stream: ?*anyopaque,
+) void;

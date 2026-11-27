@@ -10,6 +10,7 @@ const std = @import("std");
 const arena_mod = @import("arena.zig");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
+const dflash2_mod = @import("dflash2.zig");
 const qe = @import("engine.zig");
 const rw = @import("raon1_weights.zig");
 const sys = @import("sys.zig");
@@ -30,6 +31,7 @@ const Raon1PrefixCheckpoint = struct {
     rda_rec: []u8 = &.{},
     mla_kv: [rw.num_mla_layers][]u8 = @splat(&.{}),
     mla_ks: [rw.num_mla_layers][]u8 = @splat(&.{}),
+    df2_kv: []u8 = &.{},
 
     fn deinit(self: *Raon1PrefixCheckpoint) void {
         if (self.tokens.len > 0) sys.free_slice(i32, self.tokens);
@@ -37,6 +39,7 @@ const Raon1PrefixCheckpoint = struct {
         if (self.rda_rec.len > 0) sys.free_slice(u8, self.rda_rec);
         for (&self.mla_kv) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
         for (&self.mla_ks) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
+        if (self.df2_kv.len > 0) sys.free_slice(u8, self.df2_kv);
         self.* = .{};
     }
 };
@@ -127,11 +130,13 @@ pub const Raon1Engine = struct {
     d_lm_idx: [*]i32 = undefined, // [spec_max_batch, 1024]
     d_dump_buf: ?[*]f32 = null, // optional [2, 25, 2560] for dump-writes
 
-    // CUDA Graphs
+    // CUDA Graphs + Optional DFlash2 5-Layer Block-Diffusion Drafter
     decode_graph_greedy: ?*anyopaque = null,
     decode_graph_stoch: ?*anyopaque = null,
     verify_graphs_greedy: [spec_max_batch + 1]?*anyopaque = @splat(null),
     verify_graphs_stoch: [spec_max_batch + 1]?*anyopaque = @splat(null),
+    dflash2: dflash2_mod.DFlash2Runtime = .{},
+    dflash2_draft_graph: ?*anyopaque = null,
 
     // Host pinned buffers + SuffixDecoding index + Prefix cache
     h_tok_in: [*]i32 = undefined,
@@ -321,13 +326,21 @@ pub const Raon1Engine = struct {
         self.h_history = sys.alloc_zeroed(i32, self.max_seq);
         self.lookup_idx = qe.QwenSuffixIndex.init(self.max_seq);
 
+        // Note: On MXFP8 128-expert Top-6 MoE, B=8 verify reads ~7.5x more expert HBM per step
+        // than B=1 (~17.8ms vs ~3.55ms), so unconditional DFlash2 is slower than B=1 + SuffixLookup
+        // unless using a 4-bit NVFP4 checkpoint. Keep DFlash2 opt-in via LLM5090_RAON_DFLASH2=1.
+        if (std.c.getenv("LLM5090_RAON_DFLASH2") != null) {
+            _ = self.dflash2.load("/opt/models/raon-1-mini-dflash2", dflash2_mod.raon1_spec);
+        }
+
         self.reset();
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
-        sys.print("[raon1-engine] Init OK (max_seq={d}, kv={s}, runtime_vram={d:.2} GiB, graphs={s})\n", .{
+        sys.print("[raon1-engine] Init OK (max_seq={d}, kv={s}, runtime_vram={d:.2} GiB, graphs={s}, dflash2={s})\n", .{
             self.max_seq,
             if (self.kv_format == .bf16) "bf16" else "fp8",
             @as(f64, @floatFromInt(self.arena.used)) / (1024.0 * 1024.0 * 1024.0),
             if (self.use_graphs) "ON" else "OFF",
+            if (self.dflash2.active) "ON" else "OFF",
         });
     }
 
@@ -338,6 +351,8 @@ pub const Raon1Engine = struct {
         if (self.decode_graph_stoch) |g| _ = cuda.le5090_cuda_graph_destroy(g);
         for (&self.verify_graphs_greedy) |*vg| if (vg.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); };
         for (&self.verify_graphs_stoch) |*vg| if (vg.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); };
+        if (self.dflash2_draft_graph) |g| _ = cuda.le5090_cuda_graph_destroy(g);
+        self.dflash2.deinit();
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_in));
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_out));
         if (self.h_history.len > 0) sys.free_slice(i32, self.h_history);
@@ -391,6 +406,9 @@ pub const Raon1Engine = struct {
                 }
             }
         }
+        if (self.dflash2.active and cp.df2_kv.len == self.dflash2.total_kv_ring_bytes()) {
+            self.dflash2.restore_kv_rings_h2d(cp.df2_kv.ptr, s);
+        }
         self.gpu_kv_resident_slot = idx;
         self.cur_pos = @intCast(cp.len);
         cuda.qwen38_set_pos(self.d_pos, @intCast(cp.len), s);
@@ -411,7 +429,8 @@ pub const Raon1Engine = struct {
         const rec_b = @as(usize, rw.num_rda_layers) * self.rda_rec_stride_f32 * 4;
         const kv_b = if (self.kv_format == .bf16) prompt.len * rw.mla_lat_stride * 2 else prompt.len * rw.mla_lat_stride;
         const ks_b = if (self.kv_format == .fp8) prompt.len * 4 else 0;
-        const need_b = prompt.len * 4 + conv_b + rec_b + rw.num_mla_layers * (kv_b + ks_b);
+        const df2_b = if (self.dflash2.active) self.dflash2.total_kv_ring_bytes() else 0;
+        const need_b = prompt.len * 4 + conv_b + rec_b + rw.num_mla_layers * (kv_b + ks_b) + df2_b;
         if (need_b > prefix_cache_max_bytes) return;
 
         // 1) In-place session upgrade when extending an existing checkpoint (0 page faults + delta-only MLA KV copy!)
@@ -487,6 +506,13 @@ pub const Raon1Engine = struct {
                 const mks_src: [*]const u8 = @ptrCast(self.mla_ks[mi].?);
                 sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.mla_ks[mi].ptr + old_ks_b), @ptrCast(mks_src + old_ks_b), ks_b - old_ks_b, s));
             }
+        }
+        if (df2_b > 0) {
+            if (cp.df2_kv.len != df2_b) {
+                if (cp.df2_kv.len > 0) sys.free_slice(u8, cp.df2_kv);
+                cp.df2_kv = sys.alloc_uninit(u8, df2_b);
+            }
+            self.dflash2.save_kv_rings_d2h(cp.df2_kv.ptr, s);
         }
         sys.check_cuda(cuda.le5090_cuda_stream_sync(s));
         self.gpu_kv_resident_slot = ti;
@@ -657,6 +683,9 @@ pub const Raon1Engine = struct {
                 m_dir, m_det, abl.mlp_weight[l], abl.mlp_offset[l], abl.mlp_threshold[l],
                 m_dump, B, s,
             );
+            if (self.dflash2.active) {
+                self.dflash2.capture_layer(l, self.d_stream, B, s);
+            }
         }
 
         // Final 4-stream mean + RMSNorm -> FP16 in d_branch_in_h
@@ -731,6 +760,66 @@ pub const Raon1Engine = struct {
         sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, slot));
     }
 
+    fn run_dflash2_draft_graphed(self: *Raon1Engine) void {
+        const w = self.weights;
+        const d_anchor: *const i32 = @ptrCast(self.d_tokens);
+        if (self.use_graphs) {
+            if (self.dflash2_draft_graph == null) {
+                sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+                sys.check_cuda(cuda.le5090_cuda_graph_begin(self.stream));
+                self.dflash2.run_backbone(w.embed.?, d_anchor, self.d_pos, self.stream);
+                cuda.raon1_lm_head_sample(
+                    &w.unembed,
+                    self.dflash2.d_norm_h.?,
+                    null,
+                    null,
+                    self.d_out_tokens,
+                    self.d_logits,
+                    self.d_lm_val,
+                    self.d_lm_idx,
+                    null,
+                    self.d_pos,
+                    @intCast(dflash2_mod.num_drafts),
+                    self.stream,
+                );
+                self.dflash2.finish_select(
+                    self.d_logits,
+                    rw.vocab_size,
+                    d_anchor,
+                    self.dflash2.d_drafts.?,
+                    dflash2_mod.num_drafts,
+                    self.stream,
+                );
+                sys.check_cuda(cuda.le5090_cuda_graph_end_instantiate(self.stream, &self.dflash2_draft_graph));
+            }
+            sys.check_cuda(cuda.le5090_cuda_graph_launch(self.dflash2_draft_graph.?, self.stream));
+        } else {
+            self.dflash2.run_backbone(w.embed.?, d_anchor, self.d_pos, self.stream);
+            cuda.raon1_lm_head_sample(
+                &w.unembed,
+                self.dflash2.d_norm_h.?,
+                null,
+                null,
+                self.d_out_tokens,
+                self.d_logits,
+                self.d_lm_val,
+                self.d_lm_idx,
+                null,
+                self.d_pos,
+                @intCast(dflash2_mod.num_drafts),
+                self.stream,
+            );
+            self.dflash2.finish_select(
+                self.d_logits,
+                rw.vocab_size,
+                d_anchor,
+                self.dflash2.d_drafts.?,
+                dflash2_mod.num_drafts,
+                self.stream,
+            );
+        }
+    }
+
     pub fn prefill_and_sample(self: *Raon1Engine, prompt: []const i32) i32 {
         sys.check(prompt.len > 0 and prompt.len < self.max_seq);
         const stoch = self.upload_sample_cfg();
@@ -747,6 +836,12 @@ pub const Raon1Engine = struct {
             const chunk: usize = @min(limit - off, @as(usize, prefill_chunk_max));
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(prompt[off..].ptr), chunk * 4, self.stream));
             self.run_all_layers(@intCast(chunk), false, false);
+            if (self.dflash2.active) {
+                const need_df2_tail = (off + chunk + dflash2_mod.sw_cap >= prompt.len) or (save_pos > 0 and !saved and off + chunk + dflash2_mod.sw_cap >= save_pos);
+                if (need_df2_tail) {
+                    self.dflash2.commit_context(@intCast(chunk), @intCast(off), self.stream);
+                }
+            }
             if (off + chunk == prompt.len) {
                 const last_h = @as([*]u8, @ptrCast(self.d_branch_in_h)) + (chunk - 1) * rw.hidden_dim * 2;
                 cuda.raon1_lm_head_sample(
@@ -844,10 +939,22 @@ pub const Raon1Engine = struct {
             const rem_ctx: usize = self.max_seq - 1 - self.cur_pos;
             const max_k: usize = @min(spec_max_batch - 1, @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
 
-            // Prompt-Lookup / SuffixDecoding speculative verification (exact greedy or low-temp!)
-            if (self.use_mtp and !stoch and max_k >= 1) {
-                const pl_k = self.lookup_idx.lookup(self.h_history, hist_len, 5, max_k, &draft_host);
+            // Hybrid Speculative Decoding: Direct SuffixLookup (min_match=4) OR 5L DFlash2 Block-Diffusion (greedy & stochastic!)
+            if (self.use_mtp and self.presence_penalty == 0.0 and max_k >= 1) {
+                var pl_k = self.lookup_idx.lookup(self.h_history, hist_len, 4, max_k, &draft_host);
+                if (pl_k == 0 and self.dflash2.active) {
+                    const df_k: usize = @min(max_k, dflash2_mod.num_drafts);
+                    self.h_tok_in[0] = tok;
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
+                    self.run_dflash2_draft_graphed();
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.dflash2.d_drafts.?), df_k * 4, self.stream));
+                    sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
+                    var di: usize = 0;
+                    while (di < df_k) : (di += 1) draft_host[di] = self.h_tok_out[di];
+                    pl_k = df_k;
+                }
                 if (pl_k >= 1) {
+                    const P_step: u32 = self.cur_pos;
                     const B: u32 = @intCast(pl_k + 1);
                     self.h_tok_in[0] = tok;
                     @memcpy(self.h_tok_in[1..B], draft_host[0..pl_k]);
@@ -856,11 +963,12 @@ pub const Raon1Engine = struct {
                     sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), B * 4, self.stream));
 
                     if (self.use_graphs) {
-                        self.ensure_verify_graph(B, false);
-                        sys.check_cuda(cuda.le5090_cuda_graph_launch(self.verify_graphs_greedy[B].?, self.stream));
+                        self.ensure_verify_graph(B, stoch);
+                        const vg = if (stoch) self.verify_graphs_stoch[B].? else self.verify_graphs_greedy[B].?;
+                        sys.check_cuda(cuda.le5090_cuda_graph_launch(vg, self.stream));
                     } else {
                         self.run_all_layers(B, true, false);
-                        cuda.raon1_lm_head_sample(&self.weights.unembed, self.d_branch_in_h, self.d_seen_mask, &self.d_dyn_cfg[1], self.d_out_tokens, null, self.d_lm_val, self.d_lm_idx, null, self.d_pos, @intCast(B), self.stream);
+                        cuda.raon1_lm_head_sample(&self.weights.unembed, self.d_branch_in_h, self.d_seen_mask, &self.d_dyn_cfg[1], self.d_out_tokens, if (stoch) self.d_logits else null, self.d_lm_val, self.d_lm_idx, if (stoch) self.d_sample_cfg else null, self.d_pos, @intCast(B), self.stream);
                     }
                     sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), B * 4, self.stream));
                     sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
@@ -882,6 +990,9 @@ pub const Raon1Engine = struct {
                             self.rda_rec_snap, self.rda_rec_base, self.rda_rec_stride_f32,
                             @intCast(n_acc), @intCast(spec_max_batch), self.stream,
                         );
+                    }
+                    if (self.dflash2.active) {
+                        self.dflash2.commit_context(@intCast(n_acc), @intCast(P_step), self.stream);
                     }
                     cuda.qwen38_add_pos(self.d_pos, @intCast(n_acc), self.stream);
                     if (self.presence_penalty != 0.0) {

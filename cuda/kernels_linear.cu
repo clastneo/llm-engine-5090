@@ -613,6 +613,83 @@ fused_nvfp4_gate_up_swiglu_tc_kernel(
     pdl_trigger();
 }
 
+// Blackwell Tensor Core mma.sync.aligned.m16n8k16 Fused B=2..8 FP8 Gate+Up+SwiGLU -> FP16 (reads x_h ONCE!)
+template <int B_CONST>
+__global__ void __launch_bounds__(128)
+fused_fp8_gate_up_swiglu_tc_kernel(
+    const uint8_t* __restrict__ wg_data,
+    const float* __restrict__ wg_scales,
+    const uint8_t* __restrict__ wu_data,
+    const float* __restrict__ wu_scales,
+    const __half* __restrict__ x_h,
+    __half* __restrict__ out_h,
+    int N, int K) {
+    pdl_wait();
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    int row_base = blockIdx.x * 16;
+    int r0 = row_base + g;
+    int r1 = r0 + 8;
+    bool v0 = (r0 < N);
+    bool v1 = (r1 < N);
+
+    const uint4* gr0 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v0 ? r0 : 0) * K);
+    const uint4* gr1 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v1 ? r1 : 0) * K);
+    const uint4* ur0 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v0 ? r0 : 0) * K);
+    const uint4* ur1 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v1 ? r1 : 0) * K);
+
+    int n_chunks16 = K >> 4;
+    float dg0 = 0.0f, dg1 = 0.0f, dg2 = 0.0f, dg3 = 0.0f;
+    float du0 = 0.0f, du1 = 0.0f, du2 = 0.0f, du3 = 0.0f;
+
+    for (int base_c = warp * 4; base_c < n_chunks16; base_c += 16) {
+        int c = base_c + t;
+        bool vc = (c < n_chunks16);
+
+        uint4 xq0 = make_uint4(0u, 0u, 0u, 0u), xq1 = xq0;
+        if (g < B_CONST && vc) {
+            const uint4* xp = reinterpret_cast<const uint4*>(x_h + (size_t)g * K + (c << 4));
+            xq0 = __ldg(xp + 0); xq1 = __ldg(xp + 1);
+        }
+
+        uint4 g0 = (v0 && vc) ? ld_stream_u4(gr0 + c) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 g1 = (v1 && vc) ? ld_stream_u4(gr1 + c) : make_uint4(0u, 0u, 0u, 0u);
+        mma_fp8_chunk16(dg0, dg1, dg2, dg3, g0, g1, xq0, xq1);
+
+        uint4 u0 = (v0 && vc) ? ld_stream_u4(ur0 + c) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 u1 = (v1 && vc) ? ld_stream_u4(ur1 + c) : make_uint4(0u, 0u, 0u, 0u);
+        mma_fp8_chunk16(du0, du1, du2, du3, u0, u1, xq0, xq1);
+    }
+
+    __shared__ float sm_g[4][16][8];
+    __shared__ float sm_u[4][16][8];
+    sm_g[warp][g][t * 2 + 0] = dg0;
+    sm_g[warp][g][t * 2 + 1] = dg1;
+    sm_g[warp][g + 8][t * 2 + 0] = dg2;
+    sm_g[warp][g + 8][t * 2 + 1] = dg3;
+    sm_u[warp][g][t * 2 + 0] = du0;
+    sm_u[warp][g][t * 2 + 1] = du1;
+    sm_u[warp][g + 8][t * 2 + 0] = du2;
+    sm_u[warp][g + 8][t * 2 + 1] = du3;
+    __syncthreads();
+
+    int r_loc = tid >> 3;
+    int b = tid & 7;
+    int out_row = row_base + r_loc;
+    if (b < B_CONST && out_row < N) {
+        float sg = __ldg(wg_scales + out_row);
+        float su = __ldg(wu_scales + out_row);
+        float gv = (sm_g[0][r_loc][b] + sm_g[1][r_loc][b] + sm_g[2][r_loc][b] + sm_g[3][r_loc][b]) * sg;
+        float uv = (sm_u[0][r_loc][b] + sm_u[1][r_loc][b] + sm_u[2][r_loc][b] + sm_u[3][r_loc][b]) * su;
+        out_h[(size_t)b * N + out_row] = __float2half(gv * fast_sigmoid(gv) * uv);
+    }
+    pdl_trigger();
+}
+
 // Blackwell Tensor Core mma.sync.aligned.m16n8k16 Wide NVFP4 GEMV (B = 9..32, reads weights ONCE!)
 template <int TILES_B>
 __global__ void __launch_bounds__(128)
@@ -1841,6 +1918,19 @@ void le5090_launch_fused_gate_up_swiglu(
     const uint8_t* ud = static_cast<const uint8_t*>(w_up->data);
     const __half* xh = static_cast<const __half*>(x_h);
     __half* oh = static_cast<__half*>(out_h);
+    if (w_gate->kind == llm5090::WeightKind::FP8) {
+        switch (B) {
+            case 2: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<2>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 3: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<3>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 4: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<4>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 5: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<5>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 6: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<6>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 7: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<7>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            case 8: llm5090::launch_pdl(llm5090::fused_fp8_gate_up_swiglu_tc_kernel<8>, dim3(grid_tc), 128, s, gd, w_gate->row_scales, ud, w_up->row_scales, xh, oh, w_gate->rows, w_gate->cols); break;
+            default: break;
+        }
+        return;
+    }
     if (B > 8 && B <= 32) {
         if (B <= 16) {
             llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
