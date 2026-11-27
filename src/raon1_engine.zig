@@ -939,9 +939,10 @@ pub const Raon1Engine = struct {
             const rem_ctx: usize = self.max_seq - 1 - self.cur_pos;
             const max_k: usize = @min(spec_max_batch - 1, @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
 
-            // Hybrid Speculative Decoding: Direct SuffixLookup (min_match=4) OR 5L DFlash2 Block-Diffusion (greedy & stochastic!)
+            // Hybrid Speculative Decoding: Direct SuffixLookup (min_match=5, >=3 draft tokens to beat MXFP8 B=1!) OR opt-in DFlash2
             if (self.use_mtp and self.presence_penalty == 0.0 and max_k >= 1) {
-                var pl_k = self.lookup_idx.lookup(self.h_history, hist_len, 4, max_k, &draft_host);
+                var pl_k = self.lookup_idx.lookup(self.h_history, hist_len, 5, max_k, &draft_host);
+                if (pl_k < 3 and !self.dflash2.active) pl_k = 0;
                 if (pl_k == 0 and self.dflash2.active) {
                     const df_k: usize = @min(max_k, dflash2_mod.num_drafts);
                     self.h_tok_in[0] = tok;

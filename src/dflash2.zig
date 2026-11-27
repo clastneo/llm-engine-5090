@@ -219,11 +219,11 @@ pub const DFlash2Runtime = struct {
             total += align256(@as(u64, sw_cap) * KVD * 2) * 2; // ring K/V cache
         }
 
-        // Scratch & activation buffers (fused gate/up SwiGLU removes d_gate/d_up!)
+        // Scratch & activation buffers (512-tok ctx scratch unlocks cuBLAS TC prefill commit; fused SwiGLU removes d_gate/d_up!)
         total += align256(@as(u64, max_ctx_chunk) * FC_IN * 2); // d_feat_h
-        total += align256(@as(u64, block_size) * H * 4); // d_ctx_f32
-        total += align256(@as(u64, block_size) * H * 2); // d_ctx_h
-        total += align256(@as(u64, block_size) * KVD * 4) * 2; // d_ctx_k, d_ctx_v
+        total += align256(@as(u64, max_ctx_chunk) * H * 4); // d_ctx_f32
+        total += align256(@as(u64, max_ctx_chunk) * H * 2); // d_ctx_h
+        total += align256(@as(u64, max_ctx_chunk) * KVD * 4) * 2; // d_ctx_k, d_ctx_v
 
         total += align256(@as(u64, block_size) * H * 4) * 3; // d_h, d_norm_f32, d_sub_out
         total += align256(@as(u64, block_size) * H * 2) * 2; // d_norm_h, d_conv_h
@@ -298,10 +298,10 @@ pub const DFlash2Runtime = struct {
         }
 
         self.d_feat_h = self.arena.alloc_raw(@as(u64, max_ctx_chunk) * FC_IN * 2);
-        self.d_ctx_f32 = self.arena.alloc_many(f32, @intCast(@as(u64, block_size) * H));
-        self.d_ctx_h = self.arena.alloc_raw(@as(u64, block_size) * H * 2);
-        self.d_ctx_k = self.arena.alloc_many(f32, @intCast(@as(u64, block_size) * KVD));
-        self.d_ctx_v = self.arena.alloc_many(f32, @intCast(@as(u64, block_size) * KVD));
+        self.d_ctx_f32 = self.arena.alloc_many(f32, @intCast(@as(u64, max_ctx_chunk) * H));
+        self.d_ctx_h = self.arena.alloc_raw(@as(u64, max_ctx_chunk) * H * 2);
+        self.d_ctx_k = self.arena.alloc_many(f32, @intCast(@as(u64, max_ctx_chunk) * KVD));
+        self.d_ctx_v = self.arena.alloc_many(f32, @intCast(@as(u64, max_ctx_chunk) * KVD));
 
         self.d_h = self.arena.alloc_many(f32, @intCast(@as(u64, block_size) * H));
         self.d_norm_f32 = self.arena.alloc_many(f32, @intCast(@as(u64, block_size) * H));
@@ -347,23 +347,81 @@ pub const DFlash2Runtime = struct {
         );
     }
 
-    /// Commits `n_ctx` captured target hidden states (from `d_feat_h[0..n_ctx]`) into the 5-layer 2048-ring KV cache
-    /// starting at `base_pos`. Uses B<=8 Blackwell Tensor Core FP8 tiles so zero d_w_f16_scratch is needed!
-    pub fn commit_context(
+    /// Commits `n_ctx` captured target hidden states (from `d_feat_h[0..n_ctx]`) into the 5-layer 2048-ring KV cache.
+    /// - When `n_ctx > 16` and `d_w_f16_scratch != null`: uses 1-shot cuBLAS Tensor Core GEMM (64x less HBM during prefill!).
+    /// - When `n_ctx <= 16` (decode): uses 1-shot Blackwell TC GEMV + optional GPU `d_pos_ptr` (100% CUDA-Graphable!).
+    pub fn commit_context_ex(
         self: *const DFlash2Runtime,
         n_ctx: i32,
         base_pos: i32,
+        d_pos_ptr: ?*const i32,
+        d_w_f16_scratch: ?*anyopaque,
         stream: ?*anyopaque,
     ) void {
         if (!self.active or n_ctx <= 0) return;
         const H: i32 = @intCast(self.spec.hidden_size);
         const NKV: i32 = @intCast(self.spec.num_kv_heads);
+
+        if (n_ctx > 16 and d_w_f16_scratch != null) {
+            const ws = d_w_f16_scratch.?;
+            cuda.le5090_launch_prefill_gemm_h(&self.fc, self.d_feat_h.?, self.d_ctx_f32.?, ws, n_ctx, stream);
+            cuda.dflash2_rmsnorm(self.d_ctx_f32.?, self.hidden_norm.?, null, self.d_ctx_h.?, H, n_ctx, self.spec.rms_eps, stream);
+
+            var l: u32 = 0;
+            while (l < num_layers) : (l += 1) {
+                const lw = &self.layers[l];
+                cuda.le5090_launch_prefill_gemm_h(&lw.k_proj, self.d_ctx_h.?, self.d_ctx_k.?, ws, n_ctx, stream);
+                cuda.le5090_launch_prefill_gemm_h(&lw.v_proj, self.d_ctx_h.?, self.d_ctx_v.?, ws, n_ctx, stream);
+                cuda.dflash2_ctx_kv_store(
+                    self.d_ctx_k.?,
+                    self.d_ctx_v.?,
+                    lw.k_norm.?,
+                    self.k_ring[l].?,
+                    self.v_ring[l].?,
+                    NKV,
+                    n_ctx,
+                    base_pos,
+                    d_pos_ptr,
+                    self.spec.rms_eps,
+                    self.spec.rope_theta,
+                    stream,
+                );
+            }
+            return;
+        }
+
+        if (n_ctx <= 32) {
+            cuda.le5090_launch_linear_h(&self.fc, self.d_feat_h.?, self.d_ctx_f32.?, n_ctx, stream);
+            cuda.dflash2_rmsnorm(self.d_ctx_f32.?, self.hidden_norm.?, null, self.d_ctx_h.?, H, n_ctx, self.spec.rms_eps, stream);
+
+            var l: u32 = 0;
+            while (l < num_layers) : (l += 1) {
+                const lw = &self.layers[l];
+                cuda.le5090_launch_linear_h(&lw.k_proj, self.d_ctx_h.?, self.d_ctx_k.?, n_ctx, stream);
+                cuda.le5090_launch_linear_h(&lw.v_proj, self.d_ctx_h.?, self.d_ctx_v.?, n_ctx, stream);
+                cuda.dflash2_ctx_kv_store(
+                    self.d_ctx_k.?,
+                    self.d_ctx_v.?,
+                    lw.k_norm.?,
+                    self.k_ring[l].?,
+                    self.v_ring[l].?,
+                    NKV,
+                    n_ctx,
+                    base_pos,
+                    d_pos_ptr,
+                    self.spec.rms_eps,
+                    self.spec.rope_theta,
+                    stream,
+                );
+            }
+            return;
+        }
+
         const feat_stride_bytes: usize = @as(usize, self.spec.fc_in_dim()) * 2;
         const feat_base: [*]const u8 = @ptrCast(self.d_feat_h.?);
-
         var off: i32 = 0;
         while (off < n_ctx) {
-            const sub: i32 = @min(@as(i32, @intCast(block_size)), n_ctx - off);
+            const sub: i32 = @min(@as(i32, 32), n_ctx - off);
             const feat_ptr: *const anyopaque = @ptrCast(feat_base + @as(usize, @intCast(off)) * feat_stride_bytes);
             cuda.le5090_launch_linear_h(&self.fc, feat_ptr, self.d_ctx_f32.?, sub, stream);
             cuda.dflash2_rmsnorm(self.d_ctx_f32.?, self.hidden_norm.?, null, self.d_ctx_h.?, H, sub, self.spec.rms_eps, stream);
@@ -390,6 +448,15 @@ pub const DFlash2Runtime = struct {
             }
             off += sub;
         }
+    }
+
+    pub fn commit_context(
+        self: *const DFlash2Runtime,
+        n_ctx: i32,
+        base_pos: i32,
+        stream: ?*anyopaque,
+    ) void {
+        self.commit_context_ex(n_ctx, base_pos, null, null, stream);
     }
 
     pub fn total_kv_ring_bytes(self: *const DFlash2Runtime) usize {
@@ -450,9 +517,7 @@ pub const DFlash2Runtime = struct {
             cuda.dflash2_bf16_linear_h(lw.attn_conv_proj.?, self.d_norm_h.?, self.d_dyn.?, CP, H, B, stream);
             cuda.dflash2_grouped_dyn_conv(self.d_norm_f32.?, self.d_dyn.?, lw.attn_conv_base.?, null, self.d_conv_h.?, H, B, 0, stream);
 
-            cuda.le5090_launch_linear_h(&lw.q_proj, self.d_conv_h.?, self.d_q_raw.?, B, stream);
-            cuda.le5090_launch_linear_h(&lw.k_proj, self.d_conv_h.?, self.d_k_raw.?, B, stream);
-            cuda.le5090_launch_linear_h(&lw.v_proj, self.d_conv_h.?, self.d_v_raw.?, B, stream);
+            cuda.le5090_launch_fused_fp8_qkv(&lw.q_proj, &lw.k_proj, &lw.v_proj, self.d_conv_h.?, self.d_q_raw.?, self.d_k_raw.?, self.d_v_raw.?, B, stream);
             cuda.dflash2_noise_qkv_prep(
                 self.d_q_raw.?, self.d_k_raw.?, self.d_v_raw.?,
                 lw.q_norm.?, lw.k_norm.?,

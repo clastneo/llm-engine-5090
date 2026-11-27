@@ -1623,6 +1623,71 @@ fused_full_qkv_tc_kernel(
     pdl_trigger();
 }
 
+// Generic Blackwell TC Fused B=2..8 FP8 QKV Projection (any NQ, NK, K multiple of 16 -> reads x_h ONCE!)
+template <int B_CONST>
+__global__ void __launch_bounds__(128)
+fused_fp8_qkv_generic_tc_kernel(
+    const uint8_t* __restrict__ wq, const float* __restrict__ sq, int NQ,
+    const uint8_t* __restrict__ wk, const float* __restrict__ sk, int NK,
+    const uint8_t* __restrict__ wv, const float* __restrict__ sv,
+    const __half* __restrict__ x_h,
+    float* __restrict__ out_q,
+    float* __restrict__ out_k,
+    float* __restrict__ out_v,
+    int K) {
+    pdl_wait();
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int row_base = blockIdx.x * 16;
+    if (row_base >= NQ + 2 * NK) return;
+
+    const uint8_t* wp;
+    const float* sp;
+    float* op;
+    int local_base, stride_out;
+    if (row_base < NQ) { wp = wq; sp = sq; op = out_q; local_base = row_base; stride_out = NQ; }
+    else if (row_base < NQ + NK) { wp = wk; sp = sk; op = out_k; local_base = row_base - NQ; stride_out = NK; }
+    else { wp = wv; sp = sv; op = out_v; local_base = row_base - NQ - NK; stride_out = NK; }
+
+    int r0 = local_base + g;
+    int r1 = r0 + 8;
+    const uint4* wr0 = reinterpret_cast<const uint4*>(wp + (size_t)r0 * K);
+    const uint4* wr1 = reinterpret_cast<const uint4*>(wp + (size_t)r1 * K);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    for (int base_c = warp * 4; base_c < (K >> 4); base_c += 16) {
+        int c = base_c + t;
+        uint4 raw0 = ld_stream_u4(wr0 + c);
+        uint4 raw1 = ld_stream_u4(wr1 + c);
+        uint4 xq0 = make_uint4(0u, 0u, 0u, 0u), xq1 = xq0;
+        if (g < B_CONST) {
+            const uint4* xp = reinterpret_cast<const uint4*>(x_h + (size_t)g * K + (c << 4));
+            xq0 = __ldg(xp + 0); xq1 = __ldg(xp + 1);
+        }
+        mma_fp8_chunk16(d0, d1, d2, d3, raw0, raw1, xq0, xq1);
+    }
+
+    __shared__ float sm[4][16][8];
+    sm[warp][g][t * 2 + 0] = d0;
+    sm[warp][g][t * 2 + 1] = d1;
+    sm[warp][g + 8][t * 2 + 0] = d2;
+    sm[warp][g + 8][t * 2 + 1] = d3;
+    __syncthreads();
+
+    int r_loc = tid >> 3;
+    int b = tid & 7;
+    if (b < B_CONST) {
+        int out_row = local_base + r_loc;
+        float rsc = __ldg(sp + out_row);
+        float s = (sm[0][r_loc][b] + sm[1][r_loc][b] + sm[2][r_loc][b] + sm[3][r_loc][b]) * rsc;
+        op[(size_t)b * stride_out + out_row] = s;
+    }
+    pdl_trigger();
+}
+
 template <int B_CONST>
 void dispatch_linear_h_b(const LinearWeight& w, const __half* x_h, float* y, cudaStream_t s) {
     if (w.kind == WeightKind::NVFP4) {
@@ -2032,6 +2097,34 @@ void le5090_launch_fused_full_qkv_b1(
     float* out_v,
     void* stream) {
     le5090_launch_fused_full_qkv(w_q, w_k, w_v, x_h, out_q, out_k, out_v, 1, stream);
+}
+
+void le5090_launch_fused_fp8_qkv(
+    const llm5090::LinearWeight* w_q,
+    const llm5090::LinearWeight* w_k,
+    const llm5090::LinearWeight* w_v,
+    const void* x_h,
+    float* out_q,
+    float* out_k,
+    float* out_v,
+    int32_t B,
+    void* stream) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const __half* xh = static_cast<const __half*>(x_h);
+    int grid = (w_q->rows + 2 * w_k->rows + 15) / 16;
+    const uint8_t* dq = static_cast<const uint8_t*>(w_q->data);
+    const uint8_t* dk = static_cast<const uint8_t*>(w_k->data);
+    const uint8_t* dv = static_cast<const uint8_t*>(w_v->data);
+    switch (B) {
+        case 2: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<2>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 3: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<3>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 4: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<4>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 5: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<5>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 6: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<6>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 7: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<7>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        case 8: llm5090::launch_pdl(llm5090::fused_fp8_qkv_generic_tc_kernel<8>, dim3(grid), 128, s, dq, w_q->row_scales, w_q->rows, dk, w_k->row_scales, w_k->rows, dv, w_v->row_scales, xh, out_q, out_k, out_v, w_q->cols); break;
+        default: break;
+    }
 }
 
 int le5090_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes) {

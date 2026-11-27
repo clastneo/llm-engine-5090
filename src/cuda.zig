@@ -140,6 +140,17 @@ pub extern "c" fn le5090_launch_fused_full_qkv_b1(
     out_v: [*]f32,
     stream: ?*anyopaque,
 ) void;
+pub extern "c" fn le5090_launch_fused_fp8_qkv(
+    w_q: *const CLinearWeight,
+    w_k: *const CLinearWeight,
+    w_v: *const CLinearWeight,
+    x_h: *const anyopaque,
+    out_q: [*]f32,
+    out_k: [*]f32,
+    out_v: [*]f32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
 
 // --- Qwen3.8-27B Blackwell Kernels ---
 pub extern "c" fn qwen38_fill_f32(dst: [*]f32, val: f32, n: i32) void;

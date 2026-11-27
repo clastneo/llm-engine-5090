@@ -1583,8 +1583,8 @@ pub const Inkling2Engine = struct {
             const max_k_allowed: usize = @min(spec_max_batch - 1, @min(rem_gen - 1, if (rem_ctx > 1) rem_ctx - 1 else 0));
 
             if (self.use_mtp and max_k_allowed >= 1) {
-                // 1. O(1) SuffixDecoding longest-match check first (min_match_len = 5 -> unlocks faster code/RAG Copy-Decode!)
-                const min_match: usize = 5;
+                // 1. O(1) SuffixDecoding longest-match check first (min_match_len = 8 with DSpark so short false hits never break 1-graph DSpark!)
+                const min_match: usize = if (self.has_dspark) 8 else 5;
                 const pl_k = self.lookup_idx.lookup(self.h_history, hist_len, min_match, max_k_allowed, &draft_host);
 
                 var k: u32 = 0;
