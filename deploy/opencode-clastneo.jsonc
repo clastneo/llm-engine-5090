@@ -1,0 +1,216 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "clastneo": {
+      "name": "clastneo",
+      "package": "@ai-sdk/openai-compatible",
+      "compatibility": {
+        "reasoningField": "reasoning_content"
+      },
+      "settings": {
+        "baseURL": "http://127.0.0.1:8765/v1",
+        "apiKey": "local",
+        "timeout": false
+      },
+      "models": {
+        "inkling-2-mini@fp8w-q4-512k": {
+          "name": "Ink2 NV4 512K Q4",
+          "body": { "reasoning_effort": "high" },
+          "limit": { "context": 524288, "input": 460000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none" } },
+            { "id": "minimal", "body": { "reasoning_effort": "minimal" } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "medium", "body": { "reasoning_effort": "medium" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
+          ]
+        },
+        "inkling-2-mini@fp8w-fp8-256k": {
+          "name": "Ink2 NV4 256K F8",
+          "body": { "reasoning_effort": "high" },
+          "limit": { "context": 262144, "input": 220000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none" } },
+            { "id": "minimal", "body": { "reasoning_effort": "minimal" } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "medium", "body": { "reasoning_effort": "medium" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
+          ]
+        },
+        "inkling-2-mini@exact-fp8-128k": {
+          "name": "Ink2 Exact 128K",
+          "body": { "reasoning_effort": "high" },
+          "limit": { "context": 131072, "input": 112000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none" } },
+            { "id": "minimal", "body": { "reasoning_effort": "minimal" } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "medium", "body": { "reasoning_effort": "medium" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
+          ]
+        },
+        "qwen3.8-27b@q4-256k": {
+          "name": "Q3.8 NV4 256K Q4",
+          "body": { "reasoning_effort": "medium", "enable_thinking": true },
+          "limit": { "context": 262144, "input": 220000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "xhigh"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } }
+          ]
+        },
+        "qwen3.8-27b@fp8-128k": {
+          "name": "Q3.8 NV4 128K F8",
+          "body": { "reasoning_effort": "medium", "enable_thinking": true },
+          "limit": { "context": 131072, "input": 112000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "xhigh"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } }
+          ]
+        },
+        "qwen3.8-27b@bf16-64k": {
+          "name": "Q3.8 NV4 64K BF",
+          "body": { "reasoning_effort": "medium", "enable_thinking": true },
+          "limit": { "context": 65536, "input": 56000, "output": 16384 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "xhigh"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } }
+          ]
+        },
+        "raon-1-mini-nvfp4@fp8-256k": {
+          "name": "Raon1 NV4 256K F8",
+          "body": { "reasoning_effort": "high", "enable_thinking": true },
+          "limit": { "context": 262144, "input": 220000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "high", "body": { "reasoning_effort": "high", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } },
+            { "id": "max", "body": { "reasoning_effort": "max", "enable_thinking": true } }
+          ]
+        },
+        "raon-1-mini-nvfp4@bf16-256k": {
+          "name": "Raon1 NV4 256K BF",
+          "body": { "reasoning_effort": "high", "enable_thinking": true },
+          "limit": { "context": 262144, "input": 220000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "high", "body": { "reasoning_effort": "high", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } },
+            { "id": "max", "body": { "reasoning_effort": "max", "enable_thinking": true } }
+          ]
+        },
+        "raon-1-mini-nvfp4@bf16-128k": {
+          "name": "Raon1 NV4 128K BF",
+          "body": { "reasoning_effort": "high", "enable_thinking": true },
+          "limit": { "context": 131072, "input": 112000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "high", "body": { "reasoning_effort": "high", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } },
+            { "id": "max", "body": { "reasoning_effort": "max", "enable_thinking": true } }
+          ]
+        },
+        "raon-1-mini@fp8-128k": {
+          "name": "Raon1 FP8 128K F8",
+          "body": { "reasoning_effort": "medium", "enable_thinking": true },
+          "limit": { "context": 131072, "input": 112000, "output": 32768 },
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "variants": [
+            { "id": "none", "body": { "reasoning_effort": "none", "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low", "enable_thinking": true } },
+            { "id": "medium", "body": { "reasoning_effort": "medium", "enable_thinking": true } },
+            { "id": "high", "body": { "reasoning_effort": "high", "enable_thinking": true } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh", "enable_thinking": true } },
+            { "id": "max", "body": { "reasoning_effort": "max", "enable_thinking": true } }
+          ]
+        }
+      }
+    }
+  }
+}
