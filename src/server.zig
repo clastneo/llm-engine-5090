@@ -827,13 +827,25 @@ fn render_qwen_chatml(
     var has_sys = false;
     var sys_emitted = false;
     const has_tools = if (tools_raw) |tr| (tr.len > 2 and tr[0] == '[') else false;
+    const reason_instr: []const u8 = if (enable_thinking and std.ascii.eqlIgnoreCase(effort, "low"))
+        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+    else if (enable_thinking and (std.ascii.eqlIgnoreCase(effort, "xhigh") or std.ascii.eqlIgnoreCase(effort, "high") or std.ascii.eqlIgnoreCase(effort, "max")))
+        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+    else
+        "";
 
-    if (has_tools) {
+    if (reason_instr.len > 0 or has_tools) {
         _ = w.put_slice("<|im_start|>system\n");
         sys_emitted = true;
-        _ = w.put_slice("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-        _ = w.put_slice(tools_raw.?);
-        _ = w.put_slice("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n");
+        if (reason_instr.len > 0) {
+            _ = w.put_slice(reason_instr);
+            if (has_tools) _ = w.put_slice("\n\n");
+        }
+        if (has_tools) {
+            _ = w.put_slice("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+            _ = w.put_slice(tools_raw.?);
+            _ = w.put_slice("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n");
+        }
     }
 
     var iter: u32 = 0;
@@ -884,7 +896,6 @@ fn render_qwen_chatml(
         if (pos < messages_json.len and messages_json[pos] == ',') pos += 1;
     }
     if (sys_emitted and !has_sys) _ = w.put_slice("<|im_end|>\n");
-    _ = effort;
     _ = w.put_slice("<|im_start|>assistant\n");
     if (enable_thinking) {
         _ = w.put_slice("<think>\n");

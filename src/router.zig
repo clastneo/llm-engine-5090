@@ -1336,7 +1336,7 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
             .mode = .fp8,
             .kv_format = .fp8,
             .ctx = 131072,
-            .effort = "high",
+            .effort = "medium",
             .temperature = 0.7,
             .mtp_k = 7,
             .embed_on_host = true,
