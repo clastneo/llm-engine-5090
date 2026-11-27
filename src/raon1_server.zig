@@ -34,11 +34,100 @@ const ToolRec = struct {
     args_len: usize = 0,
 };
 
+const StopConfig = struct {
+    buf: [512]u8 = undefined,
+    buf_len: usize = 0,
+    offs: [8]u16 = @splat(0),
+    lens: [8]u16 = @splat(0),
+    count: usize = 0,
+    max_len: usize = 0,
+
+    inline fn seq(self: *const StopConfig, i: usize) []const u8 {
+        const o: usize = self.offs[i];
+        return self.buf[o .. o + self.lens[i]];
+    }
+
+    fn parse(body: []const u8) StopConfig {
+        var out: StopConfig = .{};
+        const raw = trim_ws(extract_raw_field(body, "stop") orelse return out);
+        if (raw.len == 0) return out;
+        if (raw[0] == '"') {
+            var p: usize = 0;
+            if (tokenizer_mod.parse_json_string(raw, &p, out.buf[0..])) |s| {
+                if (s.len > 0 and s.len < 128) {
+                    out.offs[0] = 0;
+                    out.lens[0] = @intCast(s.len);
+                    out.buf_len = s.len;
+                    out.count = 1;
+                    out.max_len = s.len;
+                }
+            }
+        } else if (raw[0] == '[') {
+            var p: usize = 1;
+            var iter: u32 = 0;
+            while (p < raw.len and out.count < 8 and iter < 32) : (iter += 1) {
+                tokenizer_mod.skip_ws(raw, &p);
+                if (p >= raw.len or raw[p] == ']') break;
+                if (raw[p] == '"' and out.buf_len < out.buf.len) {
+                    if (tokenizer_mod.parse_json_string(raw, &p, out.buf[out.buf_len..])) |s| {
+                        if (s.len > 0 and s.len < 128) {
+                            out.offs[out.count] = @intCast(out.buf_len);
+                            out.lens[out.count] = @intCast(s.len);
+                            out.count += 1;
+                            out.buf_len += s.len;
+                            if (s.len > out.max_len) out.max_len = s.len;
+                        }
+                    } else break;
+                } else {
+                    tokenizer_mod.skip_json_value(raw, &p);
+                }
+                tokenizer_mod.skip_ws(raw, &p);
+                if (p < raw.len and raw[p] == ',') p += 1;
+            }
+        }
+        return out;
+    }
+
+    fn find_earliest(self: *const StopConfig, hay: []const u8) ?usize {
+        var best: ?usize = null;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (std.mem.indexOf(u8, hay, self.seq(i))) |idx| {
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        return best;
+    }
+
+    fn tail_prefix_len(self: *const StopConfig, hay: []const u8) usize {
+        var best: usize = 0;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const s = self.seq(i);
+            if (s.len <= 1) continue;
+            const max_k = @min(hay.len, s.len - 1);
+            var k: usize = max_k;
+            while (k > best) : (k -= 1) {
+                if (std.mem.eql(u8, hay[hay.len - k ..], s[0..k])) {
+                    best = k;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+};
+
 const RaonStreamParser = struct {
     tok: *const tokenizer_mod.Tokenizer,
     raw_thinking: bool,
     in_thinking: bool,
     in_tool: bool = false,
+    stream_mode: bool = false,
+    stops: *const StopConfig,
+    stop_hit: bool = false,
+    hold_buf: [256]u8 = undefined,
+    hold_len: usize = 0,
     pending_utf8: [16]u8 = undefined,
     pending_utf8_len: usize = 0,
     content_w: sys.BufWriter,
@@ -54,17 +143,31 @@ const RaonStreamParser = struct {
         content: []const u8 = &.{},
     };
 
-    fn init(tok: *const tokenizer_mod.Tokenizer, raw_thinking: bool, start_in_thinking: bool, bufs: *Buffers, seed: u64) RaonStreamParser {
+    fn init(tok: *const tokenizer_mod.Tokenizer, raw_thinking: bool, start_in_thinking: bool, stream_mode: bool, stops: *const StopConfig, bufs: *Buffers, seed: u64) RaonStreamParser {
         return .{
             .tok = tok,
             .raw_thinking = raw_thinking,
             .in_thinking = start_in_thinking,
+            .stream_mode = stream_mode,
+            .stops = stops,
             .content_w = sys.BufWriter.init(bufs.content),
             .reasoning_w = sys.BufWriter.init(bufs.reasoning),
             .tool_raw_w = sys.BufWriter.init(bufs.tool_raw),
             .tool_store_w = sys.BufWriter.init(bufs.tool_store),
             .prng = seed,
         };
+    }
+
+    fn flush_holdback(self: *RaonStreamParser) []const u8 {
+        if (self.stop_hit or self.hold_len == 0) {
+            self.hold_len = 0;
+            return &.{};
+        }
+        const st = self.content_w.len;
+        const n = self.hold_len;
+        self.hold_len = 0;
+        if (!self.content_w.put_slice(self.hold_buf[0..n])) return &.{};
+        return self.content_w.buf[st..self.content_w.len];
     }
 
     fn flush(self: *RaonStreamParser) void {
@@ -141,11 +244,51 @@ const RaonStreamParser = struct {
             const st = self.reasoning_w.len;
             if (!self.reasoning_w.put_slice(ready)) return .{};
             return .{ .reasoning = self.reasoning_w.buf[st..self.reasoning_w.len] };
-        } else {
+        }
+        if (self.stops.count == 0) {
             const st = self.content_w.len;
             if (!self.content_w.put_slice(ready)) return .{};
             return .{ .content = self.content_w.buf[st..self.content_w.len] };
         }
+        if (!self.stream_mode) {
+            const st = self.content_w.len;
+            if (!self.content_w.put_slice(ready)) return .{};
+            const win_start = if (st > self.stops.max_len) st - self.stops.max_len else 0;
+            if (self.stops.find_earliest(self.content_w.buf[win_start..self.content_w.len])) |rel| {
+                self.content_w.len = win_start + rel;
+                self.stop_hit = true;
+            }
+            return .{};
+        }
+        // Streaming mode with stop-sequence holdback
+        const st = self.content_w.len;
+        var off: usize = 0;
+        while (off < ready.len and !self.stop_hit) {
+            const take = @min(ready.len - off, self.hold_buf.len - self.hold_len);
+            @memcpy(self.hold_buf[self.hold_len .. self.hold_len + take], ready[off .. off + take]);
+            self.hold_len += take;
+            off += take;
+            if (self.stops.find_earliest(self.hold_buf[0..self.hold_len])) |idx| {
+                if (idx > 0) _ = self.content_w.put_slice(self.hold_buf[0..idx]);
+                self.hold_len = 0;
+                self.stop_hit = true;
+                break;
+            }
+            const keep = self.stops.tail_prefix_len(self.hold_buf[0..self.hold_len]);
+            const emit_n = self.hold_len - keep;
+            if (emit_n > 0) {
+                _ = self.content_w.put_slice(self.hold_buf[0..emit_n]);
+                if (keep > 0) std.mem.copyForwards(u8, self.hold_buf[0..keep], self.hold_buf[emit_n..self.hold_len]);
+                self.hold_len = keep;
+            } else if (self.hold_len == self.hold_buf.len) {
+                // Holdback full without match: flush oldest half safely
+                const f = self.hold_len / 2;
+                _ = self.content_w.put_slice(self.hold_buf[0..f]);
+                std.mem.copyForwards(u8, self.hold_buf[0 .. self.hold_len - f], self.hold_buf[f..self.hold_len]);
+                self.hold_len -= f;
+            }
+        }
+        return .{ .content = self.content_w.buf[st..self.content_w.len] };
     }
 
     fn parse_raon_tool_call(self: *RaonStreamParser) void {
@@ -376,7 +519,8 @@ pub fn handle_chat_body(
     var id_hex: [12]u8 = undefined;
     var prng = seed;
     fill_hex(&prng, &id_hex);
-    var parser = RaonStreamParser.init(tokenizer, cfg.raw_thinking, enable_thinking, bufs, prng);
+    const stops = StopConfig.parse(body);
+    var parser = RaonStreamParser.init(tokenizer, cfg.raw_thinking, enable_thinking, stream_req, &stops, bufs, prng);
 
     if (stream_req) {
         const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
@@ -408,7 +552,7 @@ pub fn handle_chat_body(
                 if (d.content.len > 0) {
                     if (!write_sse_delta(self.cfd, self.sse_buf, self.id_hex, self.created, self.model_name, d.content, false)) return false;
                 }
-                return true;
+                return !self.parser.stop_hit;
             }
         };
         var sctx: StreamCtx = .{
@@ -428,12 +572,16 @@ pub fn handle_chat_body(
             @ptrCast(&sctx),
             &.{},
         );
+        const rem_tail = parser.flush_holdback();
+        if (rem_tail.len > 0) {
+            if (!write_sse_delta(cfd, bufs.sse, &id_hex, created, cfg.model_name, rem_tail, false)) return;
+        }
         parser.flush();
 
         if (parser.tool_count > 0) {
             if (!send_sse_tool_calls(cfd, bufs.sse, &id_hex, created, cfg.model_name, &parser)) return;
         }
-        const reason = if (parser.tool_count > 0) "tool_calls" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        const reason = if (parser.tool_count > 0) "tool_calls" else if (parser.stop_hit) "stop" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
         var sw = sys.BufWriter.init(bufs.sse);
         _ = sw.put_slice("data: {\"id\":\"chatcmpl-");
         _ = sw.put_slice(&id_hex);
@@ -451,7 +599,7 @@ pub fn handle_chat_body(
         fn on_tok(ptr: *anyopaque, tid: i32) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             _ = self.parser.feed(tid);
-            return true;
+            return !self.parser.stop_hit;
         }
     };
     var cctx: CollectCtx = .{ .parser = &parser };
@@ -466,7 +614,7 @@ pub fn handle_chat_body(
     );
     parser.flush();
 
-    const finish_reason = if (parser.tool_count > 0) "tool_calls" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+    const finish_reason = if (parser.tool_count > 0) "tool_calls" else if (parser.stop_hit) "stop" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
     var w = sys.BufWriter.init(bufs.resp);
     _ = w.put_slice("{\"id\":\"chatcmpl-");
     _ = w.put_slice(&id_hex);
@@ -540,7 +688,8 @@ pub fn handle_completions_body(
     var id_hex: [12]u8 = undefined;
     var prng = seed;
     fill_hex(&prng, &id_hex);
-    var parser = RaonStreamParser.init(tokenizer, true, false, bufs, prng);
+    const stops = StopConfig.parse(body);
+    var parser = RaonStreamParser.init(tokenizer, true, false, stream_req, &stops, bufs, prng);
 
     if (stream_req) {
         const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
@@ -555,21 +704,35 @@ pub fn handle_completions_body(
             fn on_tok(ptr: *anyopaque, tid: i32) bool {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 const d = self.parser.feed(tid);
-                if (d.content.len == 0) return true;
-                var w = sys.BufWriter.init(self.sse_buf);
-                _ = w.put_slice("data: {\"id\":\"cmpl-");
-                _ = w.put_slice(self.id_hex);
-                _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created});
-                _ = w.put_json_str(self.model_name);
-                _ = w.put_slice(",\"choices\":[{\"index\":0,\"text\":");
-                _ = w.put_json_str(d.content);
-                _ = w.put_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
-                return sys.write_all(self.cfd, w.slice());
+                if (d.content.len > 0) {
+                    var w = sys.BufWriter.init(self.sse_buf);
+                    _ = w.put_slice("data: {\"id\":\"cmpl-");
+                    _ = w.put_slice(self.id_hex);
+                    _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created});
+                    _ = w.put_json_str(self.model_name);
+                    _ = w.put_slice(",\"choices\":[{\"index\":0,\"text\":");
+                    _ = w.put_json_str(d.content);
+                    _ = w.put_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+                    if (!sys.write_all(self.cfd, w.slice())) return false;
+                }
+                return !self.parser.stop_hit;
             }
         };
         var sctx: SC = .{ .cfd = cfd, .parser = &parser, .sse_buf = bufs.sse, .id_hex = &id_hex, .created = created, .model_name = cfg.model_name };
         const res = engine.generate(bufs.prompt_ids[0..prompt_len], max_tokens_req, tokenizer.id_im_end, tokenizer.id_endoftext, SC.on_tok, @ptrCast(&sctx), &.{});
-        const reason = if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        const rem_tail = parser.flush_holdback();
+        if (rem_tail.len > 0) {
+            var w = sys.BufWriter.init(bufs.sse);
+            _ = w.put_slice("data: {\"id\":\"cmpl-");
+            _ = w.put_slice(&id_hex);
+            _ = w.put_fmt("\",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+            _ = w.put_json_str(cfg.model_name);
+            _ = w.put_slice(",\"choices\":[{\"index\":0,\"text\":");
+            _ = w.put_json_str(rem_tail);
+            _ = w.put_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+            if (!sys.write_all(cfd, w.slice())) return;
+        }
+        const reason = if (parser.stop_hit) "stop" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
         var w = sys.BufWriter.init(bufs.sse);
         _ = w.put_slice("data: {\"id\":\"cmpl-");
         _ = w.put_slice(&id_hex);
@@ -583,12 +746,12 @@ pub fn handle_completions_body(
             fn on_tok(ptr: *anyopaque, tid: i32) bool {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 _ = self.parser.feed(tid);
-                return true;
+                return !self.parser.stop_hit;
             }
         };
         var cctx: CC = .{ .parser = &parser };
         const res = engine.generate(bufs.prompt_ids[0..prompt_len], max_tokens_req, tokenizer.id_im_end, tokenizer.id_endoftext, CC.on_tok, @ptrCast(&cctx), &.{});
-        const reason = if (res.tokens_generated >= max_tokens_req) "length" else "stop";
+        const reason = if (parser.stop_hit) "stop" else if (res.tokens_generated >= max_tokens_req) "length" else "stop";
         var w = sys.BufWriter.init(bufs.resp);
         _ = w.put_slice("{\"id\":\"cmpl-");
         _ = w.put_slice(&id_hex);

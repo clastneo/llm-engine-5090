@@ -82,6 +82,7 @@ pub const Raon1Engine = struct {
     d_out_tokens: [*]i32 = undefined,
     d_pos: *i32 = undefined,
     d_sample_cfg: *cuda.CSampleConfig = undefined,
+    d_dyn_cfg: [*]f32 = undefined, // [2]: [0]=steer_alpha, [1]=presence_penalty (CUDA-graph dynamic!)
     d_seen_mask: [*]u8 = undefined,
 
     d_stream: [*]f32 = undefined, // [chunk, 10240]
@@ -195,7 +196,7 @@ pub const Raon1Engine = struct {
         tot += 5 * align256(@as(u64, rw.num_rda_layers) * @sizeOf(usize));
         tot += @as(u64, rw.num_mla_layers) * (align256(mla_kv_b) + (if (mla_ks_b > 0) align256(mla_ks_b) else 0));
 
-        tot += align256(chunk * 4) * 2 + align256(4) + align256(@sizeOf(cuda.CSampleConfig)) + align256(rw.vocab_size);
+        tot += align256(chunk * 4) * 2 + align256(4) + align256(@sizeOf(cuda.CSampleConfig)) + align256(8) + align256(rw.vocab_size);
         tot += align256(chunk * rw.stream_dim * 4); // stream
         tot += align256(chunk * 18 * 8 * 4) + align256(chunk * 4 * 4) + align256(chunk * 16 * 4);
         tot += align256(chunk * rw.hidden_dim * 2) + align256(chunk * rw.hidden_dim * 4);
@@ -264,6 +265,7 @@ pub const Raon1Engine = struct {
         self.d_out_tokens = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * 4)));
         self.d_pos = @ptrCast(@alignCast(self.arena.alloc_raw(4)));
         self.d_sample_cfg = @ptrCast(@alignCast(self.arena.alloc_raw(@sizeOf(cuda.CSampleConfig))));
+        self.d_dyn_cfg = @ptrCast(@alignCast(self.arena.alloc_raw(8)));
         self.d_seen_mask = @ptrCast(self.arena.alloc_raw(rw.vocab_size));
 
         self.d_stream = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.stream_dim * 4)));
@@ -545,7 +547,7 @@ pub const Raon1Engine = struct {
             const a_dump: ?[*]f32 = if (do_dump) self.d_dump_buf.? + @as(usize, l) * rw.hidden_dim else null;
             cuda.raon1_mhc_mix_ablate(
                 self.d_stream, self.d_branch_out, self.d_mhc_hpost, self.d_mhc_hres,
-                null, 0.0, a_dir, a_det, abl.attn_weight[l], abl.attn_offset[l], abl.attn_threshold[l],
+                null, null, a_dir, a_det, abl.attn_weight[l], abl.attn_offset[l], abl.attn_threshold[l],
                 a_dump, B, s,
             );
 
@@ -604,7 +606,7 @@ pub const Raon1Engine = struct {
             const m_dump: ?[*]f32 = if (do_dump) self.d_dump_buf.? + (@as(usize, rw.num_layers) + l) * rw.hidden_dim else null;
             cuda.raon1_mhc_mix_ablate(
                 self.d_stream, self.d_branch_out, self.d_mhc_hpost, self.d_mhc_hres,
-                lw.steer_vec, if (lw.steer_vec != null) self.steer_alpha else 0.0,
+                lw.steer_vec, if (lw.steer_vec != null) &self.d_dyn_cfg[0] else null,
                 m_dir, m_det, abl.mlp_weight[l], abl.mlp_offset[l], abl.mlp_threshold[l],
                 m_dump, B, s,
             );
@@ -615,6 +617,8 @@ pub const Raon1Engine = struct {
     }
 
     fn upload_sample_cfg(self: *Raon1Engine) bool {
+        const dyn: [2]f32 = .{ self.steer_alpha, self.presence_penalty };
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_dyn_cfg), @ptrCast(&dyn), @sizeOf([2]f32), self.stream));
         const stoch = self.sample_params.temperature > 0.0;
         if (stoch) {
             var cfg: cuda.CSampleConfig = .{
@@ -633,8 +637,8 @@ pub const Raon1Engine = struct {
         cuda.raon1_lm_head_sample(
             &self.weights.unembed,
             self.d_branch_in_h,
-            if (self.presence_penalty != 0.0) self.d_seen_mask else null,
-            self.presence_penalty,
+            self.d_seen_mask,
+            &self.d_dyn_cfg[1],
             self.d_out_tokens,
             if (stoch) self.d_logits else null,
             self.d_lm_val,
@@ -666,8 +670,8 @@ pub const Raon1Engine = struct {
         cuda.raon1_lm_head_sample(
             &self.weights.unembed,
             self.d_branch_in_h,
-            if (self.presence_penalty != 0.0) self.d_seen_mask else null,
-            self.presence_penalty,
+            self.d_seen_mask,
+            &self.d_dyn_cfg[1],
             self.d_out_tokens,
             if (stoch) self.d_logits else null,
             self.d_lm_val,
@@ -697,7 +701,7 @@ pub const Raon1Engine = struct {
                     &self.weights.unembed,
                     @ptrCast(last_h),
                     null,
-                    0.0,
+                    null,
                     self.d_out_tokens,
                     if (stoch) self.d_logits else null,
                     self.d_lm_val,
@@ -801,7 +805,7 @@ pub const Raon1Engine = struct {
                         sys.check_cuda(cuda.le5090_cuda_graph_launch(self.verify_graphs_greedy[B].?, self.stream));
                     } else {
                         self.run_all_layers(B, true, false);
-                        cuda.raon1_lm_head_sample(&self.weights.unembed, self.d_branch_in_h, if (self.presence_penalty != 0.0) self.d_seen_mask else null, self.presence_penalty, self.d_out_tokens, null, self.d_lm_val, self.d_lm_idx, null, self.d_pos, @intCast(B), self.stream);
+                        cuda.raon1_lm_head_sample(&self.weights.unembed, self.d_branch_in_h, self.d_seen_mask, &self.d_dyn_cfg[1], self.d_out_tokens, null, self.d_lm_val, self.d_lm_idx, null, self.d_pos, @intCast(B), self.stream);
                     }
                     sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), B * 4, self.stream));
                     sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));

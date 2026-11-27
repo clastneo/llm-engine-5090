@@ -412,7 +412,7 @@ mhc_mix_fast_kernel(
     const float* __restrict__ h_post,       // [B, 4]
     const float* __restrict__ h_res,        // [B, 16]
     const float* __restrict__ steer_vec,    // optional [2560]
-    float steer_alpha,
+    const float* __restrict__ steer_alpha_ptr,
     float* __restrict__ dump_last,          // optional [2560]
     int B) {
     int c = blockIdx.x * 256 + threadIdx.x;
@@ -420,7 +420,8 @@ mhc_mix_fast_kernel(
     pdl_wait();
 
     float y = branch_out[(size_t)b * H + c];
-    if (steer_vec != nullptr && steer_alpha != 0.0f) {
+    float steer_alpha = (steer_vec != nullptr && steer_alpha_ptr != nullptr) ? __ldg(steer_alpha_ptr) : 0.0f;
+    if (steer_alpha != 0.0f) {
         y = fmaf(steer_alpha, __ldg(steer_vec + c), y);
     }
     if (dump_last != nullptr && b == B - 1) dump_last[c] = y;
@@ -446,7 +447,7 @@ mhc_mix_ablate_kernel(
     const float* __restrict__ h_post,       // [B, 4]
     const float* __restrict__ h_res,        // [B, 16]
     const float* __restrict__ steer_vec,    // optional [2560]
-    float steer_alpha,
+    const float* __restrict__ steer_alpha_ptr,
     const float* __restrict__ abl_dir,      // optional [2560]
     const float* __restrict__ abl_det,      // optional [2560]
     float abl_w,
@@ -460,13 +461,14 @@ mhc_mix_ablate_kernel(
     int warp = tid >> 5;
     pdl_wait();
 
+    float steer_alpha = (steer_vec != nullptr && steer_alpha_ptr != nullptr) ? __ldg(steer_alpha_ptr) : 0.0f;
     const float* yb = branch_out + (size_t)b * H;
     float yv[10];
     #pragma unroll
     for (int i = 0; i < 10; ++i) {
         int c = tid + i * 256;
         float v = yb[c];
-        if (steer_vec != nullptr && steer_alpha != 0.0f) {
+        if (steer_alpha != 0.0f) {
             v = fmaf(steer_alpha, __ldg(steer_vec + c), v);
         }
         yv[i] = v;
@@ -2050,7 +2052,7 @@ lm_head_fp8_b1_kernel(
     const float* __restrict__ row_scales,
     const __half* __restrict__ x_h,
     const uint8_t* __restrict__ seen_mask, // optional [VOCAB]
-    float presence_penalty,
+    const float* __restrict__ pres_pen_ptr,
     float* __restrict__ out_logits,
     float* __restrict__ blk_val,
     int32_t* __restrict__ blk_idx) {
@@ -2059,6 +2061,7 @@ lm_head_fp8_b1_kernel(
     int lane = threadIdx.x & 15; // 160/16 = 10 EXACT iters!
     pdl_wait();
 
+    float presence_penalty = (seen_mask != nullptr && pres_pen_ptr != nullptr) ? __ldg(pres_pen_ptr) : 0.0f;
     float bv = -1e30f;
     int32_t bi = 0;
     int stride = LM_BLOCKS * 8;
@@ -2073,7 +2076,7 @@ lm_head_fp8_b1_kernel(
         }
         float v = half_warp_sum(acc) * __ldg(row_scales + row);
         if (lane == 0) {
-            if (seen_mask != nullptr && presence_penalty != 0.0f && seen_mask[row]) v -= presence_penalty;
+            if (presence_penalty != 0.0f && seen_mask[row]) v -= presence_penalty;
             if constexpr (WRITE_LOGITS) out_logits[row] = v;
             if (v > bv || (v == bv && row < bi)) { bv = v; bi = row; }
         }
@@ -2098,7 +2101,7 @@ lm_head_fp8_tc_kernel(
     const float* __restrict__ row_scales,
     const __half* __restrict__ x_h,
     const uint8_t* __restrict__ seen_mask,
-    float presence_penalty,
+    const float* __restrict__ pres_pen_ptr,
     float* __restrict__ out_logits,
     float* __restrict__ blk_val,
     int32_t* __restrict__ blk_idx) {
@@ -2113,6 +2116,7 @@ lm_head_fp8_tc_kernel(
     int b_loc = tid & 7;
     pdl_wait();
 
+    float presence_penalty = (seen_mask != nullptr && pres_pen_ptr != nullptr) ? __ldg(pres_pen_ptr) : 0.0f;
     __shared__ float sm[4][16][8], sm_bv[16][8];
     __shared__ int32_t sm_bi[16][8];
     float my_bv = -1e30f;
@@ -2145,7 +2149,7 @@ lm_head_fp8_tc_kernel(
         int out_row = row_base + r_loc;
         if (b_loc < B_CONST && out_row < VOCAB) {
             float v = (sm[0][r_loc][b_loc] + sm[1][r_loc][b_loc] + sm[2][r_loc][b_loc] + sm[3][r_loc][b_loc]) * __ldg(row_scales + out_row);
-            if (seen_mask != nullptr && presence_penalty != 0.0f && seen_mask[out_row]) v -= presence_penalty;
+            if (presence_penalty != 0.0f && seen_mask[out_row]) v -= presence_penalty;
             if constexpr (WRITE_LOGITS) out_logits[(size_t)b_loc * VOCAB + out_row] = v;
             if (v > my_bv || (v == my_bv && out_row < my_bi)) { my_bv = v; my_bi = out_row; }
         }
@@ -2171,7 +2175,7 @@ lm_head_bf16_kernel(
     const __nv_bfloat16* __restrict__ w_data,
     const __half* __restrict__ x_h,
     const uint8_t* __restrict__ seen_mask,
-    float presence_penalty,
+    const float* __restrict__ pres_pen_ptr,
     float* __restrict__ out_logits,
     float* __restrict__ blk_val,
     int32_t* __restrict__ blk_idx) {
@@ -2180,6 +2184,7 @@ lm_head_bf16_kernel(
     int lane = threadIdx.x & 31;
     pdl_wait();
 
+    float presence_penalty = (seen_mask != nullptr && pres_pen_ptr != nullptr) ? __ldg(pres_pen_ptr) : 0.0f;
     float bv[B_CONST]; int32_t bi[B_CONST];
     #pragma unroll
     for (int b = 0; b < B_CONST; ++b) { bv[b] = -1e30f; bi[b] = 0; }
@@ -2209,7 +2214,7 @@ lm_head_bf16_kernel(
         for (int b = 0; b < B_CONST; ++b) {
             float v = warp_sum(acc[b]);
             if (lane == 0) {
-                if (seen_mask != nullptr && presence_penalty != 0.0f && seen_mask[row]) v -= presence_penalty;
+                if (presence_penalty != 0.0f && seen_mask[row]) v -= presence_penalty;
                 if constexpr (WRITE_LOGITS) out_logits[(size_t)b * VOCAB + row] = v;
                 if (v > bv[b] || (v == bv[b] && row < bi[b])) { bv[b] = v; bi[b] = row; }
             }
@@ -2407,27 +2412,27 @@ void raon1_mhc_route_agg_norm_f16(
 
 void raon1_mhc_mix_ablate(
     float* stream_buf, const float* branch_out, const float* h_post, const float* h_res,
-    const float* steer_vec, float steer_alpha,
+    const float* steer_vec, const float* steer_alpha_ptr,
     const float* abl_dir, const float* abl_det, float abl_w, float abl_off, float abl_thresh,
     float* dump_last, int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (abl_dir == nullptr || abl_w == 0.0f) {
         if (B <= 8) {
             llm5090::launch_pdl(raon1::mhc_mix_fast_kernel, dim3(raon1::H / 256, B), 256, s,
-                stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha, dump_last, B);
+                stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha_ptr, dump_last, B);
         } else {
             raon1::mhc_mix_fast_kernel<<<dim3(raon1::H / 256, B), 256, 0, s>>>(
-                stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha, dump_last, B);
+                stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha_ptr, dump_last, B);
         }
         return;
     }
     if (B <= 8) {
         llm5090::launch_pdl(raon1::mhc_mix_ablate_kernel, dim3(B), 256, s,
-            stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha,
+            stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha_ptr,
             abl_dir, abl_det, abl_w, abl_off, abl_thresh, dump_last, B);
     } else {
         raon1::mhc_mix_ablate_kernel<<<B, 256, 0, s>>>(
-            stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha,
+            stream_buf, branch_out, h_post, h_res, steer_vec, steer_alpha_ptr,
             abl_dir, abl_det, abl_w, abl_off, abl_thresh, dump_last, B);
     }
 }
@@ -2771,7 +2776,7 @@ void raon1_mark_seen_tokens(uint8_t* seen_mask, const int32_t* toks, int32_t cou
 
 void raon1_lm_head_sample(
     const llm5090::LinearWeight* unembed, const void* x_h,
-    uint8_t* seen_mask, float presence_penalty,
+    uint8_t* seen_mask, const float* pres_pen_ptr,
     int32_t* out_tokens, float* out_logits,
     float* scratch_val, int32_t* scratch_idx,
     const llm5090::SampleConfig* sample_cfg, const int32_t* d_pos,
@@ -2785,50 +2790,50 @@ void raon1_lm_head_sample(
         const float* rs = unembed->row_scales;
         if (wr) {
             switch (B) {
-                case 1: llm5090::launch_pdl(raon1::lm_head_fp8_b1_kernel<true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 2: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<2, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 3: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<3, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 4: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<4, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 5: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<5, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 6: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<6, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 7: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<7, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 8: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<8, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(raon1::lm_head_fp8_b1_kernel<true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 2: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<2, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 3: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<3, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 4: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<4, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 5: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<5, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 6: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<6, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 7: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<7, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 8: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<8, true>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
             }
         } else {
             switch (B) {
-                case 1: llm5090::launch_pdl(raon1::lm_head_fp8_b1_kernel<false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 2: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<2, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 3: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<3, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 4: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<4, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 5: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<5, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 6: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<6, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 7: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<7, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 8: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<8, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(raon1::lm_head_fp8_b1_kernel<false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 2: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<2, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 3: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<3, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 4: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<4, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 5: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<5, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 6: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<6, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 7: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<7, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 8: llm5090::launch_pdl(raon1::lm_head_fp8_tc_kernel<8, false>, dim3(raon1::LM_BLOCKS), 128, s, wd, rs, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
             }
         }
     } else {
         const __nv_bfloat16* wb = static_cast<const __nv_bfloat16*>(unembed->data);
         if (wr) {
             switch (B) {
-                case 1: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<1, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 2: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<2, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 3: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<3, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 4: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<4, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 5: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<5, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 6: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<6, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 7: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<7, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
-                case 8: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<8, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, out_logits, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<1, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 2: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<2, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 3: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<3, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 4: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<4, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 5: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<5, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 6: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<6, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 7: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<7, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
+                case 8: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<8, true>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, out_logits, scratch_val, scratch_idx); break;
             }
         } else {
             switch (B) {
-                case 1: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<1, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 2: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<2, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 3: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<3, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 4: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<4, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 5: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<5, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 6: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<6, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 7: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<7, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
-                case 8: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<8, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, presence_penalty, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 1: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<1, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 2: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<2, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 3: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<3, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 4: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<4, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 5: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<5, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 6: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<6, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 7: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<7, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
+                case 8: llm5090::launch_pdl(raon1::lm_head_bf16_kernel<8, false>, dim3(raon1::LM_BLOCKS), 128, s, wb, xh, seen_mask, pres_pen_ptr, (float*)nullptr, scratch_val, scratch_idx); break;
             }
         }
     }
