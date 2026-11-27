@@ -1171,7 +1171,7 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
             .ctx = if (dual) 32768 else 524288,
             .effort = "medium",
             .temperature = 0.7,
-            .mtp_k = 6,
+            .mtp_k = 7,
             .embed_on_host = dual,
             .offload_layers = if (dual) 5 else 0,
         };
@@ -1185,7 +1185,8 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
         r.aliases[1] = "inkling-2-mini-abliterated";
         r.aliases[2] = "inkling-2-mini-fp8";
         r.aliases[3] = "inkling2";
-        r.alias_count = 4;
+        r.aliases[4] = "inkling-2-mini-quality";
+        r.alias_count = 5;
         cfg.routes[cfg.route_count] = r;
         cfg.route_count += 1;
     }

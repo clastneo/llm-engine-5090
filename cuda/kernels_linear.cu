@@ -1722,16 +1722,6 @@ void le5090_launch_linear_h(
             return;
         }
     }
-    if (B > 8 && B <= 32) {
-        if (B <= 16) {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        } else {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        }
-        return;
-    }
     switch (B) {
         case 1: llm5090::dispatch_linear_h_b<1>(*w, xh, y, s); break;
         case 2: llm5090::dispatch_linear_h_b<2>(*w, xh, y, s); break;
@@ -1862,16 +1852,6 @@ void le5090_launch_fused_gdn_in_proj(
     const __nv_bfloat16* wa = static_cast<const __nv_bfloat16*>(w_a);
     const __nv_bfloat16* wb = static_cast<const __nv_bfloat16*>(w_b);
     const __half* xh = static_cast<const __half*>(x_h);
-    if (B > 8 && B <= 32) {
-        if (B <= 16) {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        } else {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        }
-        return;
-    }
     switch (B) {
         case 1: llm5090::dispatch_fused_gdn_b<1>(*w_qkv, *w_z, wa, wb, xh, out_qkv, out_z, out_a, out_b, s); break;
         case 2: llm5090::dispatch_fused_gdn_b<2>(*w_qkv, *w_z, wa, wb, xh, out_qkv, out_z, out_a, out_b, s); break;
@@ -1911,16 +1891,6 @@ void le5090_launch_fused_full_qkv(
     void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
-    if (B > 8 && B <= 32) {
-        if (B <= 16) {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        } else {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>, dim3(grid_tc), 128, s,
-                gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
-        }
-        return;
-    }
     switch (B) {
         case 1: llm5090::dispatch_fused_full_qkv_b<1>(*w_q, *w_k, *w_v, xh, out_q, out_k, out_v, s); break;
         case 2: llm5090::dispatch_fused_full_qkv_b<2>(*w_q, *w_k, *w_v, xh, out_q, out_k, out_v, s); break;

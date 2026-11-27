@@ -167,6 +167,7 @@ pub extern "c" fn qwen38_gdn_replay_all48(
     rec_base: *anyopaque,
     rec_stride_bytes: usize,
     keep_count: i32,
+    hist_stride_b: i32,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn qwen38_bf16_linear_h(

@@ -197,24 +197,27 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float half_warp_sum(float v) {
+    uint32_t mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off);
+        v += __shfl_xor_sync(mask, v, off);
     }
     return v;
 }
 
 __device__ __forceinline__ float quarter_warp_sum(float v) {
+    uint32_t mask = 0xffu << (threadIdx.x & 24);
     #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off);
+        v += __shfl_xor_sync(mask, v, off);
     }
     return v;
 }
 
 __device__ __forceinline__ float sub4_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    uint32_t mask = 0xfu << (threadIdx.x & 28);
+    v += __shfl_xor_sync(mask, v, 2);
+    v += __shfl_xor_sync(mask, v, 1);
     return v;
 }
 

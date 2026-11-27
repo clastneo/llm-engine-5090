@@ -1,31 +1,31 @@
 {
-  "passed": 9,
+  "passed": 10,
   "total": 10,
-  "ok": false,
+  "ok": true,
   "tests": [
     {
       "name": "build: --help contains --swa-kv and router",
       "pass": true,
       "detail": "rc=0",
-      "ms": 112
+      "ms": 401
     },
     {
       "name": "build: tokenize works on /opt/models/inkling-2-mini",
       "pass": true,
       "detail": "rc=0",
-      "ms": 197
+      "ms": 589
     },
     {
       "name": "router: GET /health",
       "pass": true,
       "detail": "status=200",
-      "ms": 34
+      "ms": 33
     },
     {
       "name": "router: GET /v1/models",
       "pass": true,
       "detail": "status=200 ids=['inkling-2-mini', 'qwen3.8-27b']",
-      "ms": 15
+      "ms": 1
     },
     {
       "name": "router: GET /v1/router/status",
@@ -36,7 +36,7 @@
     {
       "name": "router: GET /v1/router/metrics",
       "pass": true,
-      "detail": "404 (legacy router, allowed)",
+      "detail": "status=200",
       "ms": 1
     },
     {
@@ -49,20 +49,20 @@
       "name": "router: tool calling on inkling-2-mini",
       "pass": true,
       "detail": "status=200 tool_calls=1",
-      "ms": 344
+      "ms": 396
     },
     {
       "name": "router: 2-turn prefix cache hit",
-      "pass": false,
-      "detail": "status2=200 cached_tokens=0",
-      "ms": 258
+      "pass": true,
+      "detail": "status2=200 cached_tokens=76",
+      "ms": 396
     },
     {
       "name": "router: SSE streaming",
       "pass": true,
       "detail": "chunks=32",
-      "ms": 199
+      "ms": 106
     }
   ],
-  "timestamp": 1795700157.956847
+  "timestamp": 1795743728.3652155
 }

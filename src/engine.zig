@@ -538,6 +538,7 @@ pub const Qwen38Engine = struct {
                     self.gdn_rec_base,
                     @intCast(self.gdn_rec_each_bytes),
                     keep_count,
+                    @intCast(spec_max_batch),
                     self.stream,
                 );
                 var exec: ?*anyopaque = null;
@@ -560,6 +561,7 @@ pub const Qwen38Engine = struct {
                 self.gdn_rec_base,
                 @intCast(self.gdn_rec_each_bytes),
                 keep_count,
+                @intCast(spec_max_batch),
                 self.stream,
             );
         }
