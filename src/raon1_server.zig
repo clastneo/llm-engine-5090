@@ -780,6 +780,9 @@ pub fn render_raon1_single_user_prompt(writer: *sys.BufWriter, prompt_text: []co
 
 fn emit_raon_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, has_content: bool, scratch: []u8) void {
     if (tc_arr.len < 2 or tc_arr[0] != '[') return;
+    const half = scratch.len / 2;
+    const args_scratch = scratch[0..half];
+    const val_scratch = scratch[half..];
     var tcp: usize = 1;
     var iter: u32 = 0;
     var first = true;
@@ -805,7 +808,7 @@ fn emit_raon_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, has_content: bool
                 var args_json = trim_ws(ar);
                 if (args_json.len > 0 and args_json[0] == '"') {
                     var ap: usize = 0;
-                    args_json = trim_ws(tokenizer_mod.parse_json_string(args_json, &ap, scratch) orelse "{}");
+                    args_json = trim_ws(tokenizer_mod.parse_json_string(args_json, &ap, args_scratch) orelse "{}");
                 }
                 if (args_json.len >= 2 and args_json[0] == '{') {
                     var p: usize = 1;
@@ -827,8 +830,7 @@ fn emit_raon_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, has_content: bool
                         _ = w.put_slice(">\n");
                         if (vraw.len >= 2 and vraw[0] == '"') {
                             var vp: usize = 0;
-                            var vbuf: [16384]u8 = undefined;
-                            const vstr = tokenizer_mod.parse_json_string(vraw, &vp, &vbuf) orelse vraw;
+                            const vstr = tokenizer_mod.parse_json_string(vraw, &vp, val_scratch) orelse vraw;
                             _ = w.put_slice(vstr);
                         } else {
                             _ = w.put_slice(vraw);
@@ -891,9 +893,9 @@ fn render_raon1_chatml(
 
         var rbuf: [32]u8 = undefined;
         const role = extract_string_field(mobj, "role", &rbuf) orelse "user";
-        const content = trim_ws(extract_content_text(mobj, scratch));
 
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            const content = trim_ws(extract_content_text(mobj, scratch));
             if (in_tool_user_block) {
                 _ = w.put_slice("<|im_end|>\n");
                 in_tool_user_block = false;
@@ -920,6 +922,7 @@ fn render_raon1_chatml(
                 sys_open = false;
             }
             if (std.mem.eql(u8, role, "tool")) {
+                const content = trim_ws(extract_content_text(mobj, scratch));
                 if (!in_tool_user_block) {
                     _ = w.put_slice("<|im_start|>user");
                     in_tool_user_block = true;
@@ -934,8 +937,10 @@ fn render_raon1_chatml(
                 }
                 if (std.mem.eql(u8, role, "assistant")) {
                     _ = w.put_slice("<|im_start|>assistant\n");
-                    var rsn_buf: [65536]u8 = undefined;
-                    const rsn = trim_ws(extract_string_field(mobj, "reasoning_content", &rsn_buf) orelse "");
+                    const rsn = trim_ws(
+                        extract_string_field(mobj, "reasoning_content", scratch) orelse
+                            extract_string_field(mobj, "reasoning", scratch) orelse "",
+                    );
                     if (rsn.len > 0) {
                         _ = w.put_slice("<think>\n");
                         _ = w.put_slice(rsn);
@@ -943,12 +948,14 @@ fn render_raon1_chatml(
                     } else {
                         _ = w.put_slice("<think></think>\n\n");
                     }
+                    const content = trim_ws(extract_content_text(mobj, scratch));
                     _ = w.put_slice(content);
                     if (extract_raw_field(mobj, "tool_calls")) |tc_arr| {
                         emit_raon_tool_calls(w, tc_arr, content.len > 0, scratch);
                     }
                     _ = w.put_slice("<|im_end|>\n");
                 } else {
+                    const content = trim_ws(extract_content_text(mobj, scratch));
                     _ = w.put_slice("<|im_start|>");
                     _ = w.put_slice(role);
                     _ = w.put_byte('\n');

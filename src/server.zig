@@ -424,7 +424,7 @@ pub fn handle_chat_body(
     var prompt_len: usize = 0;
     if (is_mm) {
         var mp = vision_mod.MMPrompt.init(prompt_tokens_max, 16384);
-        render_qwen_chatml_mm(&mp, tokenizer, &bufs.tok_scratch, vision.?, messages_raw, tools_raw, enable_thinking, bufs.scratch);
+        render_qwen_chatml_mm(&mp, tokenizer, &bufs.tok_scratch, vision.?, messages_raw, tools_raw, effort, enable_thinking, bufs.render, bufs.scratch);
         prompt_len = mp.len;
         mm_prompt = mp;
     } else {
@@ -778,41 +778,101 @@ pub fn render_qwen_single_user_prompt(writer: *sys.BufWriter, prompt_text: []con
     }
 }
 
-fn emit_qwen_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, scratch: []u8) void {
+fn emit_qwen_tool_calls(w: *sys.BufWriter, tc_arr: []const u8, has_content: bool, scratch: []u8) void {
     if (tc_arr.len < 2 or tc_arr[0] != '[') return;
+    const half = scratch.len / 2;
+    const args_scratch = scratch[0..half];
+    const val_scratch = scratch[half..];
     var tcp: usize = 1;
     var iter: u32 = 0;
+    var first = true;
     while (tcp < tc_arr.len and iter < 64) : (iter += 1) {
         tokenizer_mod.skip_ws(tc_arr, &tcp);
         if (tcp >= tc_arr.len or tc_arr[tcp] == ']') break;
         const st = tcp;
         tokenizer_mod.skip_json_value(tc_arr, &tcp);
         const obj = tc_arr[st..tcp];
-        if (extract_raw_field(obj, "function")) |fn_obj| {
-            var nb: [256]u8 = undefined;
-            if (extract_string_field(fn_obj, "name", &nb)) |fname| {
-                _ = w.put_slice("\n<tool_call>\n{\"name\":");
-                _ = w.put_json_str(fname);
-                _ = w.put_slice(",\"arguments\":");
-                if (extract_raw_field(fn_obj, "arguments")) |ar| {
-                    if (ar.len > 0 and ar[0] == '"') {
-                        var ap: usize = 0;
-                        const astr = tokenizer_mod.parse_json_string(ar, &ap, scratch) orelse "{}";
-                        const tr = trim_ws(astr);
-                        _ = w.put_slice(if (tr.len > 0) tr else "{}");
-                    } else {
-                        const tr = trim_ws(ar);
-                        _ = w.put_slice(if (tr.len > 0) tr else "{}");
-                    }
-                } else {
-                    _ = w.put_slice("{}");
-                }
-                _ = w.put_slice("}\n</tool_call>");
+        const fn_obj = extract_raw_field(obj, "function") orelse obj;
+        var nb: [256]u8 = undefined;
+        if (extract_string_field(fn_obj, "name", &nb)) |fname| {
+            if (first) {
+                if (has_content) _ = w.put_slice("\n\n");
+                first = false;
+            } else {
+                _ = w.put_byte('\n');
             }
+            _ = w.put_slice("<tool_call>\n<function=");
+            _ = w.put_slice(fname);
+            _ = w.put_slice(">\n");
+            if (extract_raw_field(fn_obj, "arguments")) |ar| {
+                var args_json = trim_ws(ar);
+                if (args_json.len > 0 and args_json[0] == '"') {
+                    var ap: usize = 0;
+                    args_json = trim_ws(tokenizer_mod.parse_json_string(args_json, &ap, args_scratch) orelse "{}");
+                }
+                if (args_json.len >= 2 and args_json[0] == '{') {
+                    var p: usize = 1;
+                    var kbuf: [256]u8 = undefined;
+                    var piter: u32 = 0;
+                    while (p < args_json.len and piter < 64) : (piter += 1) {
+                        tokenizer_mod.skip_ws(args_json, &p);
+                        if (p >= args_json.len or args_json[p] == '}') break;
+                        const k = tokenizer_mod.parse_json_string(args_json, &p, &kbuf) orelse break;
+                        tokenizer_mod.skip_ws(args_json, &p);
+                        if (p >= args_json.len or args_json[p] != ':') break;
+                        p += 1;
+                        tokenizer_mod.skip_ws(args_json, &p);
+                        const vs = p;
+                        tokenizer_mod.skip_json_value(args_json, &p);
+                        const vraw = trim_ws(args_json[vs..p]);
+                        _ = w.put_slice("<parameter=");
+                        _ = w.put_slice(k);
+                        _ = w.put_slice(">\n");
+                        if (vraw.len >= 2 and vraw[0] == '"') {
+                            var vp: usize = 0;
+                            const vstr = tokenizer_mod.parse_json_string(vraw, &vp, val_scratch) orelse vraw;
+                            _ = w.put_slice(vstr);
+                        } else {
+                            _ = w.put_slice(vraw);
+                        }
+                        _ = w.put_slice("\n</parameter>\n");
+                        tokenizer_mod.skip_ws(args_json, &p);
+                        if (p < args_json.len and args_json[p] == ',') p += 1;
+                    }
+                }
+            }
+            _ = w.put_slice("</function>\n</tool_call>");
         }
         tokenizer_mod.skip_ws(tc_arr, &tcp);
         if (tcp < tc_arr.len and tc_arr[tcp] == ',') tcp += 1;
     }
+}
+
+fn emit_qwen_tools_block(w: *sys.BufWriter, tools_raw: []const u8) void {
+    _ = w.put_slice("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+    var tp: usize = 1;
+    var titer: u32 = 0;
+    while (tp < tools_raw.len and titer < 128) : (titer += 1) {
+        tokenizer_mod.skip_ws(tools_raw, &tp);
+        if (tp >= tools_raw.len or tools_raw[tp] == ']') break;
+        const ts = tp;
+        tokenizer_mod.skip_json_value(tools_raw, &tp);
+        _ = w.put_byte('\n');
+        _ = w.put_slice(tools_raw[ts..tp]);
+        tokenizer_mod.skip_ws(tools_raw, &tp);
+        if (tp < tools_raw.len and tools_raw[tp] == ',') tp += 1;
+    }
+    _ = w.put_slice("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+}
+
+fn qwen_reasoning_instructions(effort: []const u8, enable_thinking: bool) []const u8 {
+    if (enable_thinking and std.ascii.eqlIgnoreCase(effort, "low")) {
+        return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+    }
+    if (enable_thinking and (std.ascii.eqlIgnoreCase(effort, "xhigh") or std.ascii.eqlIgnoreCase(effort, "high") or std.ascii.eqlIgnoreCase(effort, "max"))) {
+        return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+    }
+    return "";
 }
 
 fn render_qwen_chatml(
@@ -827,12 +887,7 @@ fn render_qwen_chatml(
     var has_sys = false;
     var sys_emitted = false;
     const has_tools = if (tools_raw) |tr| (tr.len > 2 and tr[0] == '[') else false;
-    const reason_instr: []const u8 = if (enable_thinking and std.ascii.eqlIgnoreCase(effort, "low"))
-        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
-    else if (enable_thinking and (std.ascii.eqlIgnoreCase(effort, "xhigh") or std.ascii.eqlIgnoreCase(effort, "high") or std.ascii.eqlIgnoreCase(effort, "max")))
-        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
-    else
-        "";
+    const reason_instr = qwen_reasoning_instructions(effort, enable_thinking);
 
     if (reason_instr.len > 0 or has_tools) {
         _ = w.put_slice("<|im_start|>system\n");
@@ -842,12 +897,11 @@ fn render_qwen_chatml(
             if (has_tools) _ = w.put_slice("\n\n");
         }
         if (has_tools) {
-            _ = w.put_slice("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-            _ = w.put_slice(tools_raw.?);
-            _ = w.put_slice("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n");
+            emit_qwen_tools_block(w, tools_raw.?);
         }
     }
 
+    var in_tool_user_block = false;
     var iter: u32 = 0;
     while (pos < messages_json.len and iter < 512) : (iter += 1) {
         tokenizer_mod.skip_ws(messages_json, &pos);
@@ -861,15 +915,20 @@ fn render_qwen_chatml(
         const is_asst = std.mem.eql(u8, role, "assistant");
 
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
-            const content = extract_content_text(mobj, scratch);
+            if (in_tool_user_block) {
+                _ = w.put_slice("<|im_end|>\n");
+                in_tool_user_block = false;
+            }
+            const content = trim_ws(extract_content_text(mobj, scratch));
             has_sys = true;
             if (!sys_emitted) {
                 _ = w.put_slice("<|im_start|>system\n");
                 sys_emitted = true;
-            } else {
+                _ = w.put_slice(content);
+            } else if (content.len > 0) {
                 _ = w.put_slice("\n\n");
+                _ = w.put_slice(content);
             }
-            _ = w.put_slice(content);
             _ = w.put_slice("<|im_end|>\n");
         } else {
             if (sys_emitted and !has_sys) {
@@ -877,29 +936,35 @@ fn render_qwen_chatml(
                 has_sys = true;
             }
             if (std.mem.eql(u8, role, "tool")) {
-                const content = extract_content_text(mobj, scratch);
-                _ = w.put_slice("<|im_start|>user\n<tool_response>\n");
+                const content = trim_ws(extract_content_text(mobj, scratch));
+                if (!in_tool_user_block) {
+                    _ = w.put_slice("<|im_start|>user");
+                    in_tool_user_block = true;
+                }
+                _ = w.put_slice("\n<tool_response>\n");
                 _ = w.put_slice(content);
-                _ = w.put_slice("\n</tool_response><|im_end|>\n");
+                _ = w.put_slice("\n</tool_response>");
             } else {
+                if (in_tool_user_block) {
+                    _ = w.put_slice("<|im_end|>\n");
+                    in_tool_user_block = false;
+                }
                 _ = w.put_slice("<|im_start|>");
                 _ = w.put_slice(role);
                 _ = w.put_byte('\n');
                 if (is_asst) {
                     const rsn = extract_string_field(mobj, "reasoning_content", scratch) orelse
                         extract_string_field(mobj, "reasoning", scratch) orelse "";
-                    const rsn_t = std.mem.trim(u8, rsn, " \t\r\n");
-                    if (rsn_t.len > 0) {
-                        _ = w.put_slice("<think>\n");
-                        _ = w.put_slice(rsn_t);
-                        _ = w.put_slice("\n</think>\n\n");
-                    }
+                    const rsn_t = trim_ws(rsn);
+                    _ = w.put_slice("<think>\n");
+                    _ = w.put_slice(rsn_t);
+                    _ = w.put_slice("\n</think>\n\n");
                 }
-                const content = extract_content_text(mobj, scratch);
+                const content = trim_ws(extract_content_text(mobj, scratch));
                 _ = w.put_slice(content);
                 if (is_asst) {
                     if (extract_raw_field(mobj, "tool_calls")) |tc_arr| {
-                        emit_qwen_tool_calls(w, tc_arr, scratch);
+                        emit_qwen_tool_calls(w, tc_arr, content.len > 0, scratch);
                     }
                 }
                 _ = w.put_slice("<|im_end|>\n");
@@ -909,6 +974,7 @@ fn render_qwen_chatml(
         if (pos < messages_json.len and messages_json[pos] == ',') pos += 1;
     }
     if (sys_emitted and !has_sys) _ = w.put_slice("<|im_end|>\n");
+    if (in_tool_user_block) _ = w.put_slice("<|im_end|>\n");
     _ = w.put_slice("<|im_start|>assistant\n");
     if (enable_thinking) {
         _ = w.put_slice("<think>\n");
@@ -933,21 +999,32 @@ fn render_qwen_chatml_mm(
     vision: *vision_mod.Qwen38Vision,
     messages_json: []const u8,
     tools_raw: ?[]const u8,
+    effort: []const u8,
     enable_thinking: bool,
+    render_buf: []u8,
     scratch: []u8,
 ) void {
     var pos: usize = 1;
     var has_sys = false;
     var sys_emitted = false;
     const has_tools = if (tools_raw) |tr| (tr.len > 2 and tr[0] == '[') else false;
+    const reason_instr = qwen_reasoning_instructions(effort, enable_thinking);
 
-    if (has_tools) {
-        mp.push_text(tok, tok_scratch, "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-        mp.push_text(tok, tok_scratch, tools_raw.?);
-        mp.push_text(tok, tok_scratch, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n");
+    if (reason_instr.len > 0 or has_tools) {
+        var sw = sys.BufWriter.init(render_buf);
+        _ = sw.put_slice("<|im_start|>system\n");
+        if (reason_instr.len > 0) {
+            _ = sw.put_slice(reason_instr);
+            if (has_tools) _ = sw.put_slice("\n\n");
+        }
+        if (has_tools) {
+            emit_qwen_tools_block(&sw, tools_raw.?);
+        }
+        mp.push_text(tok, tok_scratch, sw.slice());
         sys_emitted = true;
     }
 
+    var in_tool_user_block = false;
     var iter: u32 = 0;
     while (pos < messages_json.len and iter < 512) : (iter += 1) {
         tokenizer_mod.skip_ws(messages_json, &pos);
@@ -958,15 +1035,22 @@ fn render_qwen_chatml_mm(
 
         var rbuf: [32]u8 = undefined;
         const role = extract_string_field(mobj, "role", &rbuf) orelse "user";
+        const is_asst = std.mem.eql(u8, role, "assistant");
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            if (in_tool_user_block) {
+                mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+                in_tool_user_block = false;
+            }
+            const content = trim_ws(extract_content_text(mobj, scratch));
             has_sys = true;
             if (!sys_emitted) {
                 mp.push_text(tok, tok_scratch, "<|im_start|>system\n");
                 sys_emitted = true;
-            } else {
+                mp.push_text(tok, tok_scratch, content);
+            } else if (content.len > 0) {
                 mp.push_text(tok, tok_scratch, "\n\n");
+                mp.push_text(tok, tok_scratch, content);
             }
-            mp.push_text(tok, tok_scratch, extract_content_text(mobj, scratch));
             mp.push_text(tok, tok_scratch, "<|im_end|>\n");
         } else {
             if (sys_emitted and !has_sys) {
@@ -974,14 +1058,38 @@ fn render_qwen_chatml_mm(
                 has_sys = true;
             }
             if (std.mem.eql(u8, role, "tool")) {
-                mp.push_text(tok, tok_scratch, "<|im_start|>user\n<tool_response>\n");
-                mp.push_text(tok, tok_scratch, extract_content_text(mobj, scratch));
-                mp.push_text(tok, tok_scratch, "\n</tool_response><|im_end|>\n");
+                if (!in_tool_user_block) {
+                    mp.push_text(tok, tok_scratch, "<|im_start|>user");
+                    in_tool_user_block = true;
+                }
+                mp.push_text(tok, tok_scratch, "\n<tool_response>\n");
+                mp.push_text(tok, tok_scratch, trim_ws(extract_content_text(mobj, scratch)));
+                mp.push_text(tok, tok_scratch, "\n</tool_response>");
             } else {
+                if (in_tool_user_block) {
+                    mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+                    in_tool_user_block = false;
+                }
                 mp.push_text(tok, tok_scratch, "<|im_start|>");
                 mp.push_text(tok, tok_scratch, role);
                 mp.push_text(tok, tok_scratch, "\n");
+                if (is_asst) {
+                    const rsn = extract_string_field(mobj, "reasoning_content", scratch) orelse
+                        extract_string_field(mobj, "reasoning", scratch) orelse "";
+                    const rsn_t = trim_ws(rsn);
+                    mp.push_text(tok, tok_scratch, "<think>\n");
+                    mp.push_text(tok, tok_scratch, rsn_t);
+                    mp.push_text(tok, tok_scratch, "\n</think>\n\n");
+                }
+                const prev_len = mp.len;
                 emit_content_mm(mp, tok, tok_scratch, vision, mobj, scratch);
+                if (is_asst) {
+                    if (extract_raw_field(mobj, "tool_calls")) |tc_arr| {
+                        var tw = sys.BufWriter.init(render_buf);
+                        emit_qwen_tool_calls(&tw, tc_arr, mp.len > prev_len, scratch);
+                        if (tw.len > 0) mp.push_text(tok, tok_scratch, tw.slice());
+                    }
+                }
                 mp.push_text(tok, tok_scratch, "<|im_end|>\n");
             }
         }
@@ -989,6 +1097,7 @@ fn render_qwen_chatml_mm(
         if (pos < messages_json.len and messages_json[pos] == ',') pos += 1;
     }
     if (sys_emitted and !has_sys) mp.push_text(tok, tok_scratch, "<|im_end|>\n");
+    if (in_tool_user_block) mp.push_text(tok, tok_scratch, "<|im_end|>\n");
     mp.push_text(tok, tok_scratch, "<|im_start|>assistant\n");
     if (enable_thinking) {
         mp.push_text(tok, tok_scratch, "<think>\n");
