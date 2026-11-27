@@ -81,6 +81,12 @@ $miQ38.Add_Click({
     Invoke-RouterApiAsync "/v1/router/preload" '{"model":"qwen3.8-27b"}'
 })
 
+$miRaon = New-Object System.Windows.Forms.ToolStripMenuItem("Preload Raon-1-Mini (128K Hybrid MoE)")
+$miRaon.Add_Click({
+    $tray.ShowBalloonTip(2500, "LLM Engine 5090", "Loading Raon-1-Mini (128K)...", [System.Windows.Forms.ToolTipIcon]::Info)
+    Invoke-RouterApiAsync "/v1/router/preload" '{"model":"raon-1-mini"}'
+})
+
 $miDual = New-Object System.Windows.Forms.ToolStripMenuItem("Dual Co-Resident Mode (Load Both, 0s Swap)")
 $miDual.Add_Click({
     $tray.ShowBalloonTip(3000, "LLM Engine 5090", "Switching to Dual Co-Resident mode (both models in VRAM)...", [System.Windows.Forms.ToolTipIcon]::Info)
@@ -142,6 +148,7 @@ $miExitStop.Add_Click({
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void]$menu.Items.Add($miInk)
 [void]$menu.Items.Add($miQ38)
+[void]$menu.Items.Add($miRaon)
 [void]$menu.Items.Add($miDual)
 [void]$menu.Items.Add($miExcl)
 [void]$menu.Items.Add($miUnload)

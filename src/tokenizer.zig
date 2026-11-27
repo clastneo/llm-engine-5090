@@ -70,13 +70,14 @@ pub const Tokenizer = struct {
     merges_map: std.AutoHashMapUnmanaged(u64, MergeVal) = .empty,
     id_to_bytes: [][]const u8 = &.{},
     id_is_special: []bool = &.{},
-    specials: [256]SpecialEntry = undefined,
+    specials: [1024]SpecialEntry = undefined,
     special_count: usize = 0,
     byte_to_id: [256]i32 = @splat(0),
     max_id: u32 = 0,
 
     // Pre-tokenizer dialect (auto-detected from tokenizer.json)
     is_o200k: bool = false,
+    is_raon: bool = false,
 
     // Qwen3.8 control token IDs
     id_im_start: i32 = 248045,
@@ -337,10 +338,12 @@ pub const Tokenizer = struct {
         self.id_ink_end_message = self.find_special("<|end_message|>", 200010);
         self.id_ink_invoke_tool_json = self.find_special("<|content_invoke_tool_json|>", 200049);
         self.is_o200k = (self.find_special("<|content_model_end_sampling|>", -1) >= 0);
+        self.is_raon = (!self.is_o200k and self.id_im_start == 259201);
 
         const ms: f64 = @as(f64, @floatFromInt(sys.monotonic_ns() - t0)) / 1e6;
+        const mode_str: []const u8 = if (self.is_o200k) "o200k" else if (self.is_raon) "raon" else "qwen3";
         sys.print("[tokenizer] loaded vocab={d} merges={d} specials={d} mode={s} in {d:.1}ms\n", .{
-            self.vocab_map.count(), self.merges_map.count(), self.special_count, if (self.is_o200k) "o200k" else "qwen3", ms,
+            self.vocab_map.count(), self.merges_map.count(), self.special_count, mode_str, ms,
         });
         return self.vocab_map.count() > 0;
     }
@@ -444,7 +447,51 @@ pub const Tokenizer = struct {
             var end: usize = i + 1;
             const c = cps[i];
 
-            if (self.is_o200k) {
+            if (self.is_raon) {
+                // Raon-1-mini SuperBPE pre-tokenizer:
+                //  ?[CJK/Kana]+ | ?(non-CJK L M*)+(?: (non-CJK L M*)+)* | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+                if (is_cjk_kana(c) or (c == ' ' and i + 1 < n and is_cjk_kana(cps[i + 1]))) {
+                    var j = if (c == ' ') i + 1 else i;
+                    while (j < n and is_cjk_kana(cps[j])) : (j += 1) {}
+                    end = j;
+                } else if (is_non_cjk_letter(c) or (c == ' ' and i + 1 < n and is_non_cjk_letter(cps[i + 1]))) {
+                    var j = if (c == ' ') i + 1 else i;
+                    while (true) {
+                        while (j < n and (is_non_cjk_letter(cps[j]) or is_mark(cps[j]))) : (j += 1) {}
+                        if (j + 1 < n and cps[j] == ' ' and is_non_cjk_letter(cps[j + 1])) {
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    end = j;
+                } else if (is_digit(c)) {
+                    var d_end = i;
+                    while (d_end < n and is_digit(cps[d_end])) : (d_end += 1) {}
+                    const rem = (d_end - i) % 3;
+                    end = i + (if (rem == 0) 3 else rem);
+                } else if ((c == ' ' and i + 1 < n and is_punct(cps[i + 1])) or is_punct(c)) {
+                    var j = if (c == ' ') i + 1 else i;
+                    while (j < n and is_punct(cps[j])) : (j += 1) {}
+                    while (j < n and (is_nl(cps[j]) or cps[j] == '/')) : (j += 1) {}
+                    end = j;
+                } else if (is_space(c)) {
+                    var j = i;
+                    var last_nl: ?usize = null;
+                    while (j < n and is_space(cps[j])) : (j += 1) {
+                        if (is_nl(cps[j])) last_nl = j;
+                    }
+                    if (last_nl) |nl_idx| {
+                        end = nl_idx + 1;
+                    } else if (j == n) {
+                        end = j;
+                    } else if (j - i > 1) {
+                        end = j - 1;
+                    } else {
+                        end = i + 1;
+                    }
+                }
+            } else if (self.is_o200k) {
                 if (is_letter(c) or (!is_nl(c) and !is_digit(c) and i + 1 < n and is_letter(cps[i + 1]))) {
                     var j = if (is_letter(c)) i else i + 1;
                     while (j < n and is_upper_or_caseless(cps[j])) : (j += 1) {}
@@ -646,7 +693,21 @@ inline fn is_lower_or_caseless(cp: u32) bool {
     return is_letter(cp);
 }
 
-inline fn is_punct(cp: u32) bool {
+inline fn is_cjk_kana(cp: u32) bool {
+    return (cp >= 0x4E00 and cp <= 0x9FA5) or (cp >= 0x3040 and cp <= 0x309F) or (cp >= 0x30A0 and cp <= 0x30FF);
+}
+
+fn is_non_cjk_letter(cp: u32) bool {
+    return is_letter(cp) and !is_cjk_kana(cp);
+}
+
+fn is_mark(cp: u32) bool {
+    return (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or
+        (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or
+        (cp >= 0xFE20 and cp <= 0xFE2F);
+}
+
+fn is_punct(cp: u32) bool {
     return !is_space(cp) and !is_letter(cp) and !is_digit(cp);
 }
 

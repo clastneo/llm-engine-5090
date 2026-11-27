@@ -10,6 +10,9 @@ const inkling2_engine_mod = @import("inkling2_engine.zig");
 const inkling2_server_mod = @import("inkling2_server.zig");
 const inkling2_vision_mod = @import("inkling2_vision.zig");
 const inkling2_weights_mod = @import("inkling2_weights.zig");
+const raon1_engine_mod = @import("raon1_engine.zig");
+const raon1_server_mod = @import("raon1_server.zig");
+const raon1_weights_mod = @import("raon1_weights.zig");
 const router_mod = @import("router.zig");
 const server_mod = @import("server.zig");
 const sys = @import("sys.zig");
@@ -31,6 +34,19 @@ fn is_inkling2_model(model_dir: []const u8) bool {
     if (n <= 0) return false;
     const slice = buf[0..@intCast(n)];
     return std.mem.indexOf(u8, slice, "\"inkling2_loop\"") != null;
+}
+
+fn is_raon1_model(model_dir: []const u8) bool {
+    var pbuf: [1024]u8 = undefined;
+    const pz = sys.join_path_z(&pbuf, model_dir, "/config.json");
+    const fd = sys.open(pz, sys.O_RDONLY);
+    if (fd < 0) return false;
+    defer _ = sys.close(fd);
+    var buf: [8192]u8 = undefined;
+    const n = sys.read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+    const slice = buf[0..@intCast(n)];
+    return std.mem.indexOf(u8, slice, "\"raon1_mini\"") != null;
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -251,9 +267,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     const is_inkling2 = is_inkling2_model(model_directory);
+    const is_raon1 = !is_inkling2 and is_raon1_model(model_directory);
     if (!model_name_explicit) {
         if (is_inkling2) {
             model_name = if (ablation_path.len > 0) "inkling-2-mini-abliterated" else "inkling-2-mini";
+        } else if (is_raon1) {
+            model_name = "raon-1-mini";
         } else if (ablation_path.len > 0) {
             model_name = "qwen3.8-27b-abliterated";
         }
@@ -277,6 +296,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             var rw = sys.BufWriter.init(render_buf);
             if (is_inkling2) {
                 inkling2_server_mod.render_inkling2_single_user_prompt(&rw, prompt_text, effort);
+            } else if (is_raon1) {
+                raon1_server_mod.render_raon1_single_user_prompt(&rw, prompt_text, effort);
             } else {
                 server_mod.render_qwen_single_user_prompt(&rw, prompt_text, effort);
             }
@@ -514,6 +535,121 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
 
         sys.eprint("Unknown Inkling-2-Mini command '{s}'\n", .{command});
+        return 1;
+    }
+
+    if (is_raon1) {
+        const raon_mode: constants.QuantMode = if (std.mem.eql(u8, mode_str, "exact")) .exact else .fp8;
+        const raon_kv: constants.KVFormat = if (std.mem.eql(u8, kv_str, "bf16"))
+            .bf16
+        else if (std.mem.eql(u8, kv_str, "fp8"))
+            .fp8
+        else if (ctx > 65536)
+            .fp8
+        else
+            .bf16;
+        const raon_embed_host: bool = true; // fits RTX 5090 32 GiB cleanly (~26.9 GiB weights)
+
+        var rweights: raon1_weights_mod.Raon1Weights = .{};
+        if (!rweights.load(model_directory, raon_embed_host, "", raon_mode)) return 1;
+        defer rweights.deinit();
+
+        var rengine: raon1_engine_mod.Raon1Engine = .{};
+        rengine.init(&rweights, ctx, use_graphs, raon_kv);
+        rengine.use_mtp = use_mtp;
+        rengine.set_reasoning_effort(effort);
+        rengine.sample_params = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = if (seed != 0) seed else sys.monotonic_ns(),
+        };
+        defer rengine.deinit();
+
+        if (std.mem.eql(u8, command, "serve")) {
+            return raon1_server_mod.run_raon1_openai_server(&rengine, &tokenizer, .{
+                .host = host,
+                .port = port,
+                .model_name = model_name,
+                .api_key = api_key,
+                .default_effort = effort,
+                .default_temperature = temperature,
+                .default_top_p = top_p,
+                .default_top_k = top_k,
+                .context_tokens_max = ctx,
+                .raw_thinking = raw_thinking,
+            });
+        }
+
+        var prompt_len: usize = 0;
+        if (prompt_text.len > 0 and !has_tokens_arg) {
+            var input_slice: []const u8 = prompt_text;
+            if (!raw_prompt) {
+                var rw = sys.BufWriter.init(render_buf);
+                raon1_server_mod.render_raon1_single_user_prompt(&rw, prompt_text, effort);
+                input_slice = rw.slice();
+            }
+            prompt_len = tokenizer.encode_into(input_slice, true, &scratch, prompt_ids_buf);
+        } else if (tokens_file.len > 0) {
+            const fb = sys.alloc_zeroed(u8, 16 * 1024 * 1024);
+            defer sys.free_slice(u8, fb);
+            const loaded = read_file_into(tokens_file, fb) orelse return 1;
+            prompt_len = parse_csv_tokens(loaded, prompt_ids_buf);
+        } else {
+            prompt_len = parse_csv_tokens(tokens_csv, prompt_ids_buf);
+        }
+        if (prompt_len == 0 or prompt_len >= ctx) {
+            sys.eprint("[llm-engine-5090] Invalid prompt_len={d} for ctx={d}\n", .{ prompt_len, ctx });
+            return 1;
+        }
+
+        const out_tokens = sys.alloc_zeroed(i32, max_tokens + 16);
+        defer sys.free_slice(i32, out_tokens);
+
+        if (std.mem.eql(u8, command, "generate")) {
+            const res = rengine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_im_end, tokenizer.id_endoftext, null, null, out_tokens);
+            const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+            const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+            const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
+            sys.print(
+                "[llm-engine-5090-raon1-generate] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (mode={s}, kv={s}, effort={s}, spec_avg={d:.2} tok/step)\n",
+                .{ prompt_len, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, raon_mode.name(), raon_kv.name(), effort, avg_step },
+            );
+            print_token_csv("TOKENS:", out_tokens[0..res.tokens_generated]);
+            print_decoded(&tokenizer, out_tokens[0..res.tokens_generated]);
+            return 0;
+        }
+
+        if (std.mem.eql(u8, command, "bench")) {
+            const clamped_runs: usize = @max(1, @min(runs, bench_runs_max));
+            var speeds: [bench_runs_max]f64 = @splat(0.0);
+            var last_prefill: f64 = 0.0;
+            var sample_len: usize = 0;
+            var r: usize = 0;
+            while (r < clamped_runs) : (r += 1) {
+                const res = rengine.generate(prompt_ids_buf[0..prompt_len], max_tokens, tokenizer.id_im_end, tokenizer.id_endoftext, null, null, out_tokens);
+                const dec_toks: f64 = @floatFromInt(if (res.tokens_generated > 0) res.tokens_generated - 1 else 0);
+                const tps: f64 = if (res.decode_ms > 0.0) dec_toks * 1000.0 / res.decode_ms else 0.0;
+                const avg_step: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
+                speeds[r] = tps;
+                last_prefill = res.prefill_ms;
+                if (r == 0) sample_len = res.tokens_generated;
+                sys.print("  run {d}/{d}: gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (spec_avg={d:.2})\n", .{ r + 1, clamped_runs, res.tokens_generated, res.prefill_ms, res.decode_ms, tps, avg_step });
+            }
+            var si: usize = 1;
+            while (si < clamped_runs) : (si += 1) {
+                const v = speeds[si];
+                var sj: usize = si;
+                while (sj > 0 and speeds[sj - 1] > v) : (sj -= 1) speeds[sj] = speeds[sj - 1];
+                speeds[sj] = v;
+            }
+            const median: f64 = if (clamped_runs % 2 == 1) speeds[clamped_runs / 2] else 0.5 * (speeds[clamped_runs / 2 - 1] + speeds[clamped_runs / 2]);
+            sys.print("MEDIAN: {d:.2} tok/s | prefill={d:.2}ms | mode={s} | kv={s}\n", .{ median, last_prefill, raon_mode.name(), raon_kv.name() });
+            print_decoded(&tokenizer, out_tokens[0..sample_len]);
+            return 0;
+        }
+
+        sys.eprint("Unknown Raon-1-mini command '{s}'\n", .{command});
         return 1;
     }
 

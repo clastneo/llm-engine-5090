@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "cuda/kernels_inkling2.cu", .obj = "kernels_inkling2.o" },
         .{ .src = "cuda/kernels_inkling2_dspark.cu", .obj = "kernels_inkling2_dspark.o" },
         .{ .src = "cuda/kernels_inkling2_vision.cu", .obj = "kernels_inkling2_vision.o" },
+        .{ .src = "cuda/kernels_raon1.cu", .obj = "kernels_raon1.o" },
     };
 
     for (cuda_sources) |cu| {

@@ -409,6 +409,54 @@ dspark_rmsnorm_h_kernel(
     }
 }
 
+// Fused block_x += y + RMSNorm(block_x) -> out_h (and optional out_f for rows 1..num_drafts)
+__global__ void __launch_bounds__(256)
+dspark_add_rmsnorm_h_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ y,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ out_f,
+    __half* __restrict__ out_h,
+    int row_offset,
+    int norm_count) {
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    float* xb = x + (size_t)r * H;
+    const float* yb = y + (size_t)r * H;
+    float vals[9];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int d = tid + i * 256;
+        float v = xb[d] + yb[d];
+        xb[d] = v;
+        vals[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    int nr = r - row_offset;
+    if (nr < 0 || nr >= norm_count) return;
+    sq = warp_sum(sq);
+    __shared__ float sm[8], s_ir;
+    if ((tid & 31) == 0) sm[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        s_ir = rsqrtf(tot * (1.0f / (float)H) + RMS_EPS);
+    }
+    __syncthreads();
+    float ir = s_ir;
+    float* of = out_f ? (out_f + (size_t)nr * H) : nullptr;
+    __half* oh = out_h + (size_t)nr * H;
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int d = tid + i * 256;
+        float v = vals[i] * ir * __bfloat162float(w[d]);
+        oh[d] = __float2half(v);
+        if (of) of[d] = v;
+    }
+}
+
 __global__ void __launch_bounds__(128)
 dspark_block_qk_rope_kernel(
     float* __restrict__ qkv,
@@ -694,12 +742,13 @@ dspark_block_attn_kernel(
 __global__ void dspark_swiglu_h_kernel(const float* __restrict__ gu, __half* __restrict__ out_h, int B) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * MTP_INTER;
-    if (idx >= total) return;
-    int b = idx / MTP_INTER;
-    int j = idx % MTP_INTER;
-    float g = gu[(size_t)b * (2 * MTP_INTER) + j];
-    float u = gu[(size_t)b * (2 * MTP_INTER) + MTP_INTER + j];
-    out_h[idx] = __float2half((g * fast_sigmoid(g)) * u);
+    if (idx < total) {
+        int b = idx / MTP_INTER;
+        int j = idx % MTP_INTER;
+        float g = gu[(size_t)b * (2 * MTP_INTER) + j];
+        float u = gu[(size_t)b * (2 * MTP_INTER) + MTP_INTER + j];
+        out_h[idx] = __float2half((g * fast_sigmoid(g)) * u);
+    }
 }
 
 __global__ void dspark_add_res_kernel(float* __restrict__ x, const float* __restrict__ y, int n) {
@@ -832,32 +881,40 @@ dspark_base_logits_nvfp4_mma_kernel(
     pdl_trigger();
 }
 
+template <int B_CONST>
 __global__ void __launch_bounds__(128)
-bf16_matvec_small_kernel(
+bf16_matvec_batched_kernel(
     const __nv_bfloat16* __restrict__ w, // [N, H]
-    const float* __restrict__ x,         // [B, H]
-    float* __restrict__ y,               // [B, N]
-    int N, int B) {
+    const float* __restrict__ x,         // [B_CONST, H]
+    float* __restrict__ y,               // [B_CONST, N]
+    int N) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp;
-    int b = blockIdx.y;
-    if (row >= N || b >= B) return;
+    if (row >= N) return;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * H);
-    const float4* xf = reinterpret_cast<const float4*>(x + (size_t)b * H);
-    float acc = 0.0f;
+    float acc[B_CONST];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) acc[b] = 0.0f;
     for (int blk = lane; blk < (H >> 3); blk += 32) {
         uint4 w8 = ld_stream_u4(wr + blk);
         const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
-        float4 x0 = __ldg(xf + blk * 2);
-        float4 x1 = __ldg(xf + blk * 2 + 1);
         float2 w0 = __bfloat1622float2(wb[0]), w1 = __bfloat1622float2(wb[1]);
         float2 w2 = __bfloat1622float2(wb[2]), w3 = __bfloat1622float2(wb[3]);
-        acc = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, fmaf(w1.y, x0.w,
-              fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, fmaf(w3.y, x1.w, acc))))))));
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            const float4* xf = reinterpret_cast<const float4*>(x + (size_t)b * H);
+            float4 x0 = __ldg(xf + blk * 2);
+            float4 x1 = __ldg(xf + blk * 2 + 1);
+            acc[b] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, fmaf(w1.y, x0.w,
+                     fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, fmaf(w3.y, x1.w, acc[b]))))))));
+        }
     }
-    float s = warp_sum(acc);
-    if (lane == 0) y[(size_t)b * N + row] = s;
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        float s = warp_sum(acc[b]);
+        if (lane == 0) y[(size_t)b * N + row] = s;
+    }
 }
 
 __global__ void copy_f_prev_zero_state_kernel(
@@ -1427,18 +1484,18 @@ void ink2_dspark_draft(
     float* blk_csum    = blk_cm + ink2_ds::MARKOV_BLOCKS;
     float* base_logits = blk_csum + ink2_ds::MARKOV_BLOCKS;
 
-    // 1. Init 8-row block [anchor, mask x7]
+    // 1. Init 8-row block [anchor, mask x7] + initial input_norm
     ink2_ds::dspark_init_block_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
         static_cast<const __nv_bfloat16*>(embed),
         static_cast<const __nv_bfloat16*>(embed_norm),
         static_cast<const __nv_bfloat16*>(dw->mask_embed),
         d_anchor, block_x);
+    ink2_ds::dspark_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
+        block_x, static_cast<const __nv_bfloat16*>(dw->layers[0].input_norm), (float*)nullptr, normed_h);
 
-    // 2. 3 dense NVFP4 DSpark layers
+    // 2. 3 dense NVFP4 DSpark layers (fused add_res + rmsnorm!)
     for (int l = 0; l < ink2_ds::MTP_LAYERS; ++l) {
         const llm5090::Ink2DsparkLayerWeights& dl = dw->layers[l];
-        ink2_ds::dspark_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
-            block_x, static_cast<const __nv_bfloat16*>(dl.input_norm), nullptr, normed_h);
         le5090_launch_linear_h(&dl.w_qkv, normed_h, qkv, ink2_ds::MTP_BLOCK, stream);
         ink2_ds::dspark_block_qk_rope_kernel<<<dim3(ink2_ds::MTP_BLOCK, ink2_ds::NUM_HEADS + ink2_ds::NUM_KV_HEADS), ink2_ds::HD, 0, s>>>(
             qkv, static_cast<const __nv_bfloat16*>(dl.q_norm), static_cast<const __nv_bfloat16*>(dl.k_norm), d_pos);
@@ -1448,31 +1505,40 @@ void ink2_dspark_draft(
         }
         ink2_ds::dspark_block_attn_kernel<<<dim3(ink2_ds::NUM_HEADS, ink2_ds::MTP_BLOCK), 256, 0, s>>>(
             qkv, static_cast<const __nv_bfloat16*>(ctx_k[l]), static_cast<const __nv_bfloat16*>(ctx_v[l]),
-            dl.is_local ? nullptr : split_buf, ctx_cap[l], dl.is_local ? ink2_ds::SWA_WIN : 0, d_pos, attn_out_h);
+            dl.is_local ? (const float*)nullptr : split_buf, ctx_cap[l], dl.is_local ? ink2_ds::SWA_WIN : 0, d_pos, attn_out_h);
         le5090_launch_linear_h(&dl.w_o, attn_out_h, o_tmp, ink2_ds::MTP_BLOCK, stream);
-        ink2_ds::dspark_add_res_kernel<<<(ink2_ds::MTP_BLOCK * ink2_ds::H + 255) / 256, 256, 0, s>>>(
-            block_x, o_tmp, ink2_ds::MTP_BLOCK * ink2_ds::H);
+        ink2_ds::dspark_add_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
+            block_x, o_tmp, static_cast<const __nv_bfloat16*>(dl.post_norm), (float*)nullptr, normed_h, 0, ink2_ds::MTP_BLOCK);
 
-        ink2_ds::dspark_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
-            block_x, static_cast<const __nv_bfloat16*>(dl.post_norm), nullptr, normed_h);
         le5090_launch_linear_h(&dl.w_gu, normed_h, gu, ink2_ds::MTP_BLOCK, stream);
         ink2_ds::dspark_swiglu_h_kernel<<<(ink2_ds::MTP_BLOCK * ink2_ds::MTP_INTER + 255) / 256, 256, 0, s>>>(
             gu, swiglu_h, ink2_ds::MTP_BLOCK);
         le5090_launch_linear_h(&dl.w_down, swiglu_h, o_tmp, ink2_ds::MTP_BLOCK, stream);
-        ink2_ds::dspark_add_res_kernel<<<(ink2_ds::MTP_BLOCK * ink2_ds::H + 255) / 256, 256, 0, s>>>(
-            block_x, o_tmp, ink2_ds::MTP_BLOCK * ink2_ds::H);
+        if (l + 1 < ink2_ds::MTP_LAYERS) {
+            ink2_ds::dspark_add_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
+                block_x, o_tmp, static_cast<const __nv_bfloat16*>(dw->layers[l + 1].input_norm), (float*)nullptr, normed_h, 0, ink2_ds::MTP_BLOCK);
+        } else {
+            // 3. Fused final add_res + final norm on rows 1..num_drafts -> normed (F32) + normed_h (F16)
+            ink2_ds::dspark_add_rmsnorm_h_kernel<<<ink2_ds::MTP_BLOCK, 256, 0, s>>>(
+                block_x, o_tmp, static_cast<const __nv_bfloat16*>(dw->norm_w), normed, normed_h, 1, num_drafts);
+        }
     }
 
-    // 3. Final norm on rows 1..num_drafts -> normed (F32) + normed_h (F16)
-    ink2_ds::dspark_rmsnorm_h_kernel<<<num_drafts, 256, 0, s>>>(
-        block_x + ink2_ds::H, static_cast<const __nv_bfloat16*>(dw->norm_w), normed, normed_h);
-
-    // 4. Precompute Markov inputs + zero state
+    // 4. Precompute Markov inputs + zero state (batched rnn_w_h reads 3.54 MB ONCE instead of 7x!)
     ink2_ds::copy_f_prev_zero_state_kernel<<<(ink2_ds::H + 255) / 256, 256, 0, s>>>(f_ring, d_pos, f_prev, state);
-    ink2_ds::bf16_matvec_small_kernel<<<dim3(768 / 4, 1), 128, 0, s>>>(
-        static_cast<const __nv_bfloat16*>(dw->rnn_w_f), f_prev, c_f, 768, 1);
-    ink2_ds::bf16_matvec_small_kernel<<<dim3(768 / 4, num_drafts), 128, 0, s>>>(
-        static_cast<const __nv_bfloat16*>(dw->rnn_w_h), normed, c_h, 768, num_drafts);
+    ink2_ds::bf16_matvec_batched_kernel<1><<<768 / 4, 128, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(dw->rnn_w_f), f_prev, c_f, 768);
+    const __nv_bfloat16* rwh = static_cast<const __nv_bfloat16*>(dw->rnn_w_h);
+    switch (num_drafts) {
+        case 1: ink2_ds::bf16_matvec_batched_kernel<1><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 2: ink2_ds::bf16_matvec_batched_kernel<2><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 3: ink2_ds::bf16_matvec_batched_kernel<3><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 4: ink2_ds::bf16_matvec_batched_kernel<4><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 5: ink2_ds::bf16_matvec_batched_kernel<5><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 6: ink2_ds::bf16_matvec_batched_kernel<6><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        case 7: ink2_ds::bf16_matvec_batched_kernel<7><<<768 / 4, 128, 0, s>>>(rwh, normed, c_h, 768); break;
+        default: break;
+    }
 
     // 5. TC NVFP4 base_logits[num_drafts, Vd] + inline fold_b
     int Vd = dw->draft_vocab_size;
@@ -1499,15 +1565,15 @@ void ink2_dspark_draft(
             static_cast<const __nv_bfloat16*>(dw->markov_w1),
             c_h + i * 768, c_f, prev_ptr, state, raw_rnn);
         const float* bl_i = base_logits + (size_t)i * Vd;
-        float* dp_i = out_draft_probs ? (out_draft_probs + (size_t)i * Vd) : nullptr;
+        float* dp_i = out_draft_probs ? (out_draft_probs + (size_t)i * Vd) : (float*)nullptr;
         llm5090::launch_pdl(
             ink2_ds::markov_fold_stage1_nvfp4_kernel, dim3(ink2_ds::MARKOV_BLOCKS), 256, s,
             static_cast<const uint8_t*>(dw->fold_w.data), dw->fold_w.scales, dw->fold_w.global_scale,
             bl_i, raw_rnn, state, blk_val, blk_idx, blk_cm, blk_csum, dp_i, sample_cfg, Vd);
         ink2_ds::markov_fold_stage2_kernel<<<1, 1024, 0, s>>>(
             blk_val, blk_idx, blk_cm, blk_csum, dw->draft_vocab_ids,
-            out_drafts + i, out_conf ? (out_conf + i) : nullptr,
-            dp_i, out_draft_q_sel ? (out_draft_q_sel + i) : nullptr,
+            out_drafts + i, out_conf ? (out_conf + i) : (float*)nullptr,
+            dp_i, out_draft_q_sel ? (out_draft_q_sel + i) : (float*)nullptr,
             out_draft_is_delta, sample_cfg, d_pos, i, Vd);
     }
 }

@@ -83,7 +83,7 @@ pub const html: []const u8 =
     \\button.sm{padding:5px 10px;font-size:12px}
     \\.toggle{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--text);cursor:pointer;user-select:none}
     \\.toggle input{accent-color:var(--accent);width:16px;height:16px;cursor:pointer}
-    \\.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:18px}
+    \\.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px;margin-bottom:18px}
     \\@media(max-width:960px){.grid{grid-template-columns:1fr}}
     \\.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px;display:flex;flex-direction:column;gap:12px}
     \\.card.loaded{border-color:#22c55e66;box-shadow:0 0 0 1px #22c55e22 inset}
@@ -240,6 +240,10 @@ pub const html: []const u8 =
     \\    const swa = (r.swa_kv==='bf16' ? 0.34 : (r.swa_kv==='fp8' ? 0.18 : 0.10));
     \\    const glob = 0.011 * ctxK * kvMult;
     \\    return Math.max(2.0, w + swa + glob + 0.55);
+    \\  } else if(r.arch==='raon1'){
+    \\    let w = (r.mode==='exact' ? 29.2 : 26.95);
+    \\    const mla = 0.004 * ctxK * (r.kv==='bf16' ? 2.0 : 1.0);
+    \\    return w + mla + 0.65;
     \\  } else {
     \\    let w = 18.6;
     \\    if(r.embed_on_host) w -= 2.59;
@@ -387,7 +391,7 @@ pub const html: []const u8 =
     \\      opt.value = r.id; opt.textContent = r.id;
     \\      sel.appendChild(opt);
     \\      const p = r.id.replace(/[^a-zA-Z0-9_-]/g,'_');
-    \\      const maxOff = r.arch==='inkling2' ? 24 : 64;
+    \\      const maxOff = r.arch==='inkling2' ? 24 : (r.arch==='raon1' ? 0 : 64);
     \\      const card = document.createElement('div');
     \\      card.className = 'card';
     \\      card.dataset.id = r.id;
@@ -430,7 +434,7 @@ pub const html: []const u8 =
     \\          </div>
     \\          <div class="fld"><label>Effort</label>
     \\            <select id="f_${p}_effort" onchange="onFieldChange('${r.id}')">
-    \\              <option value="none">none</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option>
+    \\              <option value="none">none</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
     \\            </select>
     \\          </div>
     \\          <div class="fld"><label>MTP Draft K</label>

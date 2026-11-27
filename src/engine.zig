@@ -40,7 +40,7 @@ pub const TokenCallback = *const fn (ctx: *anyopaque, token_id: i32) bool;
 pub const LogitsCallback = *const fn (ctx: *anyopaque, pos_offset: usize, logits: []const f32, count: usize) bool;
 
 /// SuffixDecoding (CMU/Snowflake, NeurIPS 2025) O(1) hash-chain longest-suffix matcher.
-const QwenSuffixIndex = struct {
+pub const QwenSuffixIndex = struct {
     const table_size: usize = 65536;
     const table_mask: usize = table_size - 1;
     const empty_slot: u32 = 0xFFFFFFFF;
@@ -49,7 +49,7 @@ const QwenSuffixIndex = struct {
     next_link: []u32 = &.{},
     indexed_len: usize = 0,
 
-    fn init(max_seq: usize) QwenSuffixIndex {
+    pub fn init(max_seq: usize) QwenSuffixIndex {
         const b = sys.alloc_zeroed(u32, table_size);
         @memset(b, empty_slot);
         const nl = sys.alloc_zeroed(u32, max_seq);
@@ -57,13 +57,13 @@ const QwenSuffixIndex = struct {
         return .{ .buckets = b, .next_link = nl, .indexed_len = 0 };
     }
 
-    fn deinit(self: *QwenSuffixIndex) void {
+    pub fn deinit(self: *QwenSuffixIndex) void {
         if (self.buckets.len > 0) sys.free_slice(u32, self.buckets);
         if (self.next_link.len > 0) sys.free_slice(u32, self.next_link);
         self.* = .{};
     }
 
-    fn reset(self: *QwenSuffixIndex) void {
+    pub fn reset(self: *QwenSuffixIndex) void {
         if (self.buckets.len > 0) @memset(self.buckets, empty_slot);
         self.indexed_len = 0;
     }
@@ -77,7 +77,7 @@ const QwenSuffixIndex = struct {
         return @intCast(h & table_mask);
     }
 
-    fn index_upto(self: *QwenSuffixIndex, history: []const i32, len: usize) void {
+    pub fn index_upto(self: *QwenSuffixIndex, history: []const i32, len: usize) void {
         if (self.buckets.len == 0 or len < 4) return;
         const limit = @min(len, self.next_link.len);
         var p: usize = if (self.indexed_len >= 4) self.indexed_len else 3;
@@ -89,7 +89,7 @@ const QwenSuffixIndex = struct {
         self.indexed_len = limit;
     }
 
-    fn lookup(self: *const QwenSuffixIndex, history: []const i32, hist_len: usize, min_match: usize, max_k: usize, out_draft: []i32) usize {
+    pub fn lookup(self: *const QwenSuffixIndex, history: []const i32, hist_len: usize, min_match: usize, max_k: usize, out_draft: []i32) usize {
         if (self.buckets.len == 0 or hist_len < @max(min_match, 4) or max_k == 0) return 0;
         const tip = hist_len - 1;
         const h = hash4(history[tip - 3], history[tip - 2], history[tip - 1], history[tip]);

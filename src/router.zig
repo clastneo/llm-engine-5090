@@ -17,6 +17,9 @@ const inkling2_engine_mod = @import("inkling2_engine.zig");
 const inkling2_server_mod = @import("inkling2_server.zig");
 const inkling2_vision_mod = @import("inkling2_vision.zig");
 const inkling2_weights_mod = @import("inkling2_weights.zig");
+const raon1_engine_mod = @import("raon1_engine.zig");
+const raon1_server_mod = @import("raon1_server.zig");
+const raon1_weights_mod = @import("raon1_weights.zig");
 const router_ui = @import("router_ui.zig");
 const server_mod = @import("server.zig");
 const sys = @import("sys.zig");
@@ -39,7 +42,15 @@ fn handle_sig(_: i32) callconv(.c) void {
     if (fd >= 0) _ = sys.close(fd);
 }
 
-pub const ModelArch = enum { qwen38, inkling2 };
+pub const ModelArch = enum { qwen38, inkling2, raon1 };
+
+fn arch_name(a: ModelArch) []const u8 {
+    return switch (a) {
+        .qwen38 => "qwen38",
+        .inkling2 => "inkling2",
+        .raon1 => "raon1",
+    };
+}
 
 pub const RouteEntry = struct {
     id: []const u8 = "",
@@ -118,6 +129,11 @@ const LoadedSlot = union(enum) {
         engine: inkling2_engine_mod.Inkling2Engine,
         vision: inkling2_vision_mod.Inkling2Vision,
     },
+    raon1: struct {
+        tokenizer: tokenizer_mod.Tokenizer,
+        weights: raon1_weights_mod.Raon1Weights,
+        engine: raon1_engine_mod.Raon1Engine,
+    },
 
     fn is_loaded(self: *const LoadedSlot) bool {
         return self.* != .none;
@@ -139,6 +155,12 @@ const LoadedSlot = union(enum) {
                 ink.engine.deinit();
                 ink.weights.deinit();
                 ink.tokenizer.deinit();
+            },
+            .raon1 => |*r| {
+                sys.print("[router] Unloading '{s}' (Raon-1-mini)...\n", .{id});
+                r.engine.deinit();
+                r.weights.deinit();
+                r.tokenizer.deinit();
             },
         }
         self.* = .none;
@@ -322,6 +344,10 @@ fn estimate_route_vram_bytes(r: *const RouteEntry) u64 {
         };
         const glob_b: u64 = ctx_u64 * 11 * 1024 * kv_mult;
         return w + swa_b + glob_b + 600 * 1024 * 1024;
+    } else if (r.arch == .raon1) {
+        const w = raon1_weights_mod.Raon1Weights.estimate_vram_bytes(true, r.mode);
+        const mla_b: u64 = ctx_u64 * 7 * 576 * (if (r.kv_format == .bf16) @as(u64, 2) else @as(u64, 1));
+        return w + mla_b + 650 * 1024 * 1024;
     } else {
         const emb_host = r.embed_on_host or (r.ctx > 131072);
         const w = weights_mod.Qwen38Weights.estimate_vram_bytes(emb_host, r.offload_layers);
@@ -359,6 +385,13 @@ fn sync_prefix_stats(state: *RouterState, slots: *[max_routes]LoadedSlot) void {
                 state.stats[i].prefix_cache_slots_used = 0;
                 state.stats[i].prefix_cache_slots_max = 1;
                 state.stats[i].prefix_cache_host_mb = 0;
+            },
+            .raon1 => |*r| {
+                state.stats[i].prefix_cache_hits = r.engine.prefix_cache_hits;
+                state.stats[i].prefix_cache_misses = r.engine.prefix_cache_misses;
+                state.stats[i].prefix_cache_slots_used = r.engine.prefix_cache_slots_used();
+                state.stats[i].prefix_cache_slots_max = 8;
+                state.stats[i].prefix_cache_host_mb = r.engine.prefix_cache_host_bytes() / (1024 * 1024);
             },
             .none => {
                 state.stats[i].prefix_cache_slots_used = 0;
@@ -483,7 +516,7 @@ fn ensure_slot_loaded(state: *RouterState, slots: *[max_routes]LoadedSlot, targe
         "[router] Loading slot '{s}' (arch={s}, mode={s}, kv={s}, swa_kv={s}, ctx={d}, embed_host={s}, offload={d}L, ablation={s})...\n",
         .{
             r.id,
-            if (r.arch == .inkling2) "inkling2" else "qwen38",
+            arch_name(r.arch),
             r.mode.name(),
             r.kv_format.name(),
             r.swa_kv_format.name(),
@@ -538,6 +571,26 @@ fn ensure_slot_loaded(state: *RouterState, slots: *[max_routes]LoadedSlot, targe
                 q.engine.use_mtp = r.use_mtp;
                 q.engine.mtp_k = r.mtp_k;
                 q.vision.init(r.model_dir);
+                ok = true;
+            }
+        },
+        .raon1 => {
+            slots[target_idx] = .{ .raon1 = .{
+                .tokenizer = .{},
+                .weights = .{},
+                .engine = .{},
+            } };
+            var rn = &slots[target_idx].raon1;
+            const rkv: constants.KVFormat = if (r.kv_format == .bf16) .bf16 else .fp8;
+            if (!rn.tokenizer.load(r.model_dir)) {
+                slots[target_idx] = .none;
+            } else if (!rn.weights.load(r.model_dir, true, "", r.mode)) {
+                rn.tokenizer.deinit();
+                slots[target_idx] = .none;
+            } else {
+                rn.engine.init(&rn.weights, r.ctx, r.use_graphs, rkv);
+                rn.engine.use_mtp = r.use_mtp;
+                rn.engine.set_reasoning_effort(r.effort);
                 ok = true;
             }
         },
@@ -698,6 +751,7 @@ fn gpu_worker_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 while (i < rc) : (i += 1) {
                     switch (slots[i]) {
                         .inkling2 => |*ink| ink.engine.clear_prefix_cache(),
+                        .raon1 => |*rn| rn.engine.clear_prefix_cache(),
                         else => {},
                     }
                 }
@@ -769,6 +823,14 @@ fn gpu_worker_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                             server_mod.handle_completions_body(job.cfd, job.body, &q.engine, &q.tokenizer, scfg, &qwen_bufs);
                         }
                     },
+                    .raon1 => |*rn| {
+                        rn.engine.use_mtp = r.use_mtp;
+                        if (is_chat) {
+                            raon1_server_mod.handle_chat_body(job.cfd, job.body, &rn.engine, &rn.tokenizer, scfg, &qwen_bufs);
+                        } else {
+                            raon1_server_mod.handle_completions_body(job.cfd, job.body, &rn.engine, &rn.tokenizer, scfg, &qwen_bufs);
+                        }
+                    },
                     .none => {},
                 }
 
@@ -800,7 +862,8 @@ fn canonical_effort(v: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(v, "low")) return "low";
     if (std.ascii.eqlIgnoreCase(v, "medium")) return "medium";
     if (std.ascii.eqlIgnoreCase(v, "high")) return "high";
-    if (std.ascii.eqlIgnoreCase(v, "xhigh") or std.ascii.eqlIgnoreCase(v, "max")) return "xhigh";
+    if (std.ascii.eqlIgnoreCase(v, "xhigh")) return "xhigh";
+    if (std.ascii.eqlIgnoreCase(v, "max")) return "max";
     return null;
 }
 
@@ -847,7 +910,11 @@ fn handle_config_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
         }
         if (extract_json_bool(body, "embed_on_host")) |b| r.embed_on_host = b;
         if (extract_json_u64(body, "offload_layers")) |ov| {
-            const cap: u64 = if (r.arch == .inkling2) inkling2_weights_mod.physical_layers else weights_mod.layer_count;
+            const cap: u64 = switch (r.arch) {
+                .inkling2 => inkling2_weights_mod.physical_layers,
+                .qwen38 => weights_mod.layer_count,
+                .raon1 => 0,
+            };
             r.offload_layers = @intCast(@min(ov, cap));
         }
         if (extract_json_bool(body, "use_mtp")) |b| r.use_mtp = b;
@@ -932,6 +999,12 @@ fn handle_preset_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
                 r.ctx = 32768;
                 r.embed_on_host = true;
                 r.offload_layers = 5;
+            } else if (r.arch == .raon1) {
+                r.mode = .fp8;
+                r.kv_format = .fp8;
+                r.ctx = 131072;
+                r.embed_on_host = true;
+                r.offload_layers = 0;
             } else {
                 // ~13.3 GiB VRAM: embed on host (-2.59G) + 28 NVFP4 MLP layers on host (-3.78G) + 32K Q4 KV
                 // Combined ~25.4 GiB -> leaves ~2.1+ GiB free VRAM headroom on RTX 5090 with BOTH models resident!
@@ -949,6 +1022,12 @@ fn handle_preset_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
                 r.ctx = 524288;
                 r.embed_on_host = false;
                 r.offload_layers = 0;
+            } else if (r.arch == .raon1) {
+                r.mode = .fp8;
+                r.kv_format = .fp8;
+                r.ctx = 131072;
+                r.embed_on_host = true;
+                r.offload_layers = 0;
             } else {
                 r.mode = .exact;
                 r.kv_format = .q4;
@@ -964,6 +1043,10 @@ fn handle_preset_job(state: *RouterState, slots: *[max_routes]LoadedSlot, body: 
     if (load_all) {
         var li: usize = 0;
         while (li < rc) : (li += 1) {
+            state.lock();
+            const arch_li = state.cfg.routes[li].arch;
+            state.unlock();
+            if (is_dual and arch_li == .raon1) continue;
             if (ensure_slot_loaded(state, slots, li)) loaded_cnt += 1;
             if (!is_dual) break;
         }
@@ -1029,7 +1112,7 @@ fn write_status_or_metrics_json(state: *RouterState, resp_buf: []u8, include_met
             "{{\"id\":\"{s}\",\"arch\":\"{s}\",\"mode\":\"{s}\",\"kv\":\"{s}\",\"swa_kv\":\"{s}\",\"ctx\":{d},\"embed_on_host\":{s},\"offload_layers\":{d},\"use_mtp\":{s},\"mtp_k\":{d},\"effort\":\"{s}\",\"temperature\":{d:.2},\"top_p\":{d:.2},\"top_k\":{d},\"ablation_enabled\":{s},\"has_ablation_file\":{s},\"loaded\":{s},\"aliases\":[",
             .{
                 r.id,
-                if (r.arch == .inkling2) "inkling2" else "qwen38",
+                arch_name(r.arch),
                 r.mode.name(),
                 r.kv_format.name(),
                 r.swa_kv_format.name(),
@@ -1095,7 +1178,9 @@ pub fn detect_arch(model_dir: []const u8) ModelArch {
     var buf: [8192]u8 = undefined;
     const n = sys.read(fd, &buf, buf.len);
     if (n <= 0) return .qwen38;
-    if (std.mem.indexOf(u8, buf[0..@intCast(n)], "\"inkling2_loop\"") != null) return .inkling2;
+    const slice = buf[0..@intCast(n)];
+    if (std.mem.indexOf(u8, slice, "\"inkling2_loop\"") != null) return .inkling2;
+    if (std.mem.indexOf(u8, slice, "\"raon1_mini\"") != null) return .raon1;
     return .qwen38;
 }
 
@@ -1112,8 +1197,14 @@ pub fn parse_route_spec(spec: []const u8) ?RouteEntry {
             r.id = k;
             r.model_dir = v;
             r.arch = detect_arch(v);
-            r.mode = if (r.arch == .inkling2) .fp8 else .exact;
-            r.mtp_k = if (r.arch == .inkling2) 6 else 4;
+            r.mode = if (r.arch == .qwen38) .exact else .fp8;
+            r.mtp_k = if (r.arch == .qwen38) 4 else 7;
+            if (r.arch == .raon1) {
+                r.kv_format = .fp8;
+                r.ctx = 131072;
+                r.effort = "high";
+                r.embed_on_host = true;
+            }
             first = false;
             continue;
         }
@@ -1218,6 +1309,29 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
         cfg.routes[cfg.route_count] = r;
         cfg.route_count += 1;
     }
+    if (file_exists("/opt/models/raon-1-mini/config.json") and cfg.route_count < max_routes) {
+        var r: RouteEntry = .{
+            .id = "raon-1-mini",
+            .model_dir = "/opt/models/raon-1-mini",
+            .arch = .raon1,
+            .mode = .fp8,
+            .kv_format = .fp8,
+            .ctx = 131072,
+            .effort = "high",
+            .temperature = 0.7,
+            .mtp_k = 7,
+            .embed_on_host = true,
+            .offload_layers = 0,
+            .ablation_enabled = false,
+        };
+        r.aliases[0] = "raon1-engine5090";
+        r.aliases[1] = "raon1";
+        r.aliases[2] = "raon-1";
+        r.aliases[3] = "raon";
+        r.alias_count = 4;
+        cfg.routes[cfg.route_count] = r;
+        cfg.route_count += 1;
+    }
 }
 
 pub fn run_router_server(cfg_in: RouterConfig) u8 {
@@ -1303,7 +1417,7 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
     while (ri < state.cfg.route_count) : (ri += 1) {
         const r = &state.cfg.routes[ri];
         sys.print("  - route '{s}' -> {s} ({s}, mode={s}, kv={s}, swa_kv={s}, ctx={d}, offload={d}L)\n", .{
-            r.id, r.model_dir, if (r.arch == .inkling2) "inkling2" else "qwen38", r.mode.name(), r.kv_format.name(), r.swa_kv_format.name(), r.ctx, r.offload_layers,
+            r.id, r.model_dir, arch_name(r.arch), r.mode.name(), r.kv_format.name(), r.swa_kv_format.name(), r.ctx, r.offload_layers,
         });
     }
 
