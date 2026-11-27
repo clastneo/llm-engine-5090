@@ -19,6 +19,49 @@ const vision_mod = @import("vision.zig");
 
 pub const prefill_chunk_max: u32 = 512;
 pub const spec_max_batch: u32 = 32;
+pub const prefix_max_slots: usize = 8;
+
+const Qwen38PrefixCheckpoint = struct {
+    valid: bool = false,
+    last_used_tick: u64 = 0,
+    has_mtp: bool = false,
+    has_df2: bool = false,
+    len: usize = 0,
+    tokens: []i32 = &.{},
+    gdn_conv: []u8 = &.{},
+    gdn_rec: []u8 = &.{},
+    k_data: [qw.full_layer_count][]u8 = @splat(&.{}),
+    v_data: [qw.full_layer_count][]u8 = @splat(&.{}),
+    k_scales: [qw.full_layer_count][]u8 = @splat(&.{}),
+    v_scales: [qw.full_layer_count][]u8 = @splat(&.{}),
+    df2_kv: []u8 = &.{},
+    mtp_prev_h: [qw.hidden_dim]f32 = @splat(0),
+
+    fn host_bytes(self: *const Qwen38PrefixCheckpoint) usize {
+        var tot: usize = 0;
+        if (self.tokens.len > 0) tot += self.tokens.len * @sizeOf(i32);
+        tot += self.gdn_conv.len + self.gdn_rec.len;
+        for (self.k_data) |s| tot += s.len;
+        for (self.v_data) |s| tot += s.len;
+        for (self.k_scales) |s| tot += s.len;
+        for (self.v_scales) |s| tot += s.len;
+        tot += self.df2_kv.len;
+        tot += qw.hidden_dim * @sizeOf(f32);
+        return tot;
+    }
+
+    fn deinit(self: *Qwen38PrefixCheckpoint) void {
+        if (self.tokens.len > 0) sys.free_slice(i32, self.tokens);
+        if (self.gdn_conv.len > 0) sys.free_slice(u8, self.gdn_conv);
+        if (self.gdn_rec.len > 0) sys.free_slice(u8, self.gdn_rec);
+        for (&self.k_data) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
+        for (&self.v_data) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
+        for (&self.k_scales) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
+        for (&self.v_scales) |*s| if (s.*.len > 0) sys.free_slice(u8, s.*);
+        if (self.df2_kv.len > 0) sys.free_slice(u8, self.df2_kv);
+        self.* = .{};
+    }
+};
 
 pub const SampleParams = struct {
     temperature: f32 = 0.0,
@@ -284,21 +327,37 @@ pub const Qwen38Engine = struct {
     h_history: []i32 = &.{},
     suffix_idx: QwenSuffixIndex = .{},
 
-    // Multi-turn Host-RAM Prefix KV + GDN State Cache (0 extra VRAM, 100% bit-exact!)
-    prefix_valid: bool = false,
-    prefix_has_mtp: bool = false,
-    prefix_has_df2: bool = false,
-    prefix_len: usize = 0,
-    prefix_tokens: []i32 = &.{},
-    prefix_gdn_conv: ?*anyopaque = null,
-    prefix_gdn_rec: ?*anyopaque = null,
-    prefix_df2_kv: ?*anyopaque = null,
-    prefix_mtp_prev_h: [qw.hidden_dim]f32 = @splat(0),
+    // Multi-turn Host-RAM 8-Slot LRU Prefix KV + GDN + DFlash2 + MTP Cache (0 extra VRAM, 100% bit-exact!)
+    prefix_slots: [prefix_max_slots]Qwen38PrefixCheckpoint = @splat(.{}),
+    prefix_lru_clock: u64 = 0,
+    prefix_cache_hits: u64 = 0,
+    prefix_cache_misses: u64 = 0,
     prefix_cached_tokens_last: usize = 0,
 
     // Optional DFlash2 5-Layer Block-Diffusion Drafter (z-lab/Qwen3.8-27B-DFlash2)
     dflash2: dflash2_mod.DFlash2Runtime = .{},
     dflash2_draft_graph: ?*anyopaque = null,
+
+    pub fn prefix_cache_slots_used(self: *const Qwen38Engine) usize {
+        var n: usize = 0;
+        for (&self.prefix_slots) |*cp| if (cp.valid) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn prefix_cache_host_bytes(self: *const Qwen38Engine) usize {
+        var tot: usize = 0;
+        for (&self.prefix_slots) |*cp| if (cp.valid) {
+            tot += cp.host_bytes();
+        };
+        return tot;
+    }
+
+    pub fn clear_prefix_cache(self: *Qwen38Engine) void {
+        for (&self.prefix_slots) |*cp| cp.deinit();
+        self.prefix_lru_clock = 0;
+    }
 
     pub fn init(
         self: *Qwen38Engine,
@@ -466,15 +525,6 @@ pub const Qwen38Engine = struct {
         const hist_cap: usize = @intCast(@min(max_seq, 262_144));
         self.h_history = sys.alloc_zeroed(i32, hist_cap);
         self.suffix_idx = QwenSuffixIndex.init(hist_cap);
-        self.prefix_tokens = sys.alloc_zeroed(i32, hist_cap);
-        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&self.prefix_gdn_conv, @intCast(gdn_conv_tot), 0));
-        sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&self.prefix_gdn_rec, @intCast(gdn_rec_tot), 0));
-
-        if (weights.offload_layers == 0) {
-            if (self.dflash2.load("/opt/models/qwen38-27b-dflash2", dflash2_mod.qwen38_spec)) {
-                sys.check_cuda(cuda.le5090_cuda_malloc_host_pinned(&self.prefix_df2_kv, self.dflash2.total_kv_ring_bytes(), 0));
-            }
-        }
 
         self.reset();
         sys.print(
@@ -531,10 +581,6 @@ pub const Qwen38Engine = struct {
         for (&self.df2_commit_graphs) |*gp| {
             if (gp.*) |g| { _ = cuda.le5090_cuda_graph_destroy(g); gp.* = null; }
         }
-        if (self.prefix_df2_kv) |p| {
-            _ = cuda.le5090_cuda_free_host(p);
-            self.prefix_df2_kv = null;
-        }
         self.dflash2.deinit();
         if (self.d_dump_writes) |p| {
             _ = cuda.le5090_cuda_free(@ptrCast(p));
@@ -542,9 +588,7 @@ pub const Qwen38Engine = struct {
         }
         self.suffix_idx.deinit();
         sys.free_slice(i32, self.h_history);
-        sys.free_slice(i32, self.prefix_tokens);
-        if (self.prefix_gdn_conv) |p| _ = cuda.le5090_cuda_free_host(p);
-        if (self.prefix_gdn_rec) |p| _ = cuda.le5090_cuda_free_host(p);
+        self.clear_prefix_cache();
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_in));
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_tok_out));
         _ = cuda.le5090_cuda_free_host(@ptrCast(self.h_draft_out));
@@ -1328,55 +1372,141 @@ pub const Qwen38Engine = struct {
         }
     }
 
-    fn save_prefix_checkpoint(self: *Qwen38Engine, tokens: []const i32, has_mtp: bool) void {
-        if (tokens.len == 0 or tokens.len > self.prefix_tokens.len) return;
-        @memcpy(self.prefix_tokens[0..tokens.len], tokens);
-        self.prefix_len = tokens.len;
-        self.prefix_has_mtp = has_mtp;
-        self.prefix_has_df2 = self.dflash2.active;
-        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(self.prefix_gdn_conv.?, self.gdn_conv_base, @intCast(self.gdn_conv_block_bytes), self.stream));
-        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(self.prefix_gdn_rec.?, self.gdn_rec_base, @intCast(self.gdn_rec_block_bytes), self.stream));
+    pub fn save_prefix_checkpoint(self: *Qwen38Engine, tokens: []const i32, has_mtp: bool) void {
+        if (tokens.len == 0 or tokens.len > self.max_seq) return;
+        // 1) Slot selection: reuse identical prefix slot, else first empty slot, else LRU (lowest last_used_tick)
+        var slot: ?usize = null;
+        for (&self.prefix_slots, 0..) |*cp, i| {
+            if (cp.valid and cp.len == tokens.len and std.mem.eql(i32, cp.tokens[0..cp.len], tokens)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == null) {
+            for (&self.prefix_slots, 0..) |*cp, i| {
+                if (!cp.valid) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == null) {
+            var oldest: u64 = std.math.maxInt(u64);
+            for (&self.prefix_slots, 0..) |*cp, i| {
+                if (cp.last_used_tick < oldest) {
+                    oldest = cp.last_used_tick;
+                    slot = i;
+                }
+            }
+        }
+        const ti = slot orelse return;
+        var cp = &self.prefix_slots[ti];
+        cp.deinit();
+        cp.* = .{};
+
+        cp.len = tokens.len;
+        cp.has_mtp = has_mtp;
+        cp.has_df2 = self.dflash2.active;
+        cp.tokens = sys.alloc_zeroed(i32, tokens.len);
+        @memcpy(cp.tokens, tokens);
+
+        const s = self.stream;
+        const conv_b: usize = @intCast(self.gdn_conv_block_bytes);
+        const rec_b: usize = @intCast(self.gdn_rec_block_bytes);
+        cp.gdn_conv = sys.alloc_zeroed(u8, conv_b);
+        cp.gdn_rec = sys.alloc_zeroed(u8, rec_b);
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.gdn_conv.ptr), self.gdn_conv_base, conv_b, s));
+        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.gdn_rec.ptr), self.gdn_rec_base, rec_b, s));
+
+        // D2H K/V (+ per-token scales when kv_format != .bf16) for positions 0..len on every full-attn layer
+        const data_bytes: usize = @intCast(kv_layer_data_bytes(@intCast(tokens.len), self.kv_format));
+        const scale_bytes: usize = @intCast(kv_layer_scale_bytes(@intCast(tokens.len), self.kv_format));
+        var fi: u32 = 0;
+        while (fi < qw.full_layer_count) : (fi += 1) {
+            cp.k_data[fi] = sys.alloc_zeroed(u8, data_bytes);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.k_data[fi].ptr), self.k_caches[fi], data_bytes, s));
+            cp.v_data[fi] = sys.alloc_zeroed(u8, data_bytes);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.v_data[fi].ptr), self.v_caches[fi], data_bytes, s));
+            if (self.kv_format != .bf16) {
+                cp.k_scales[fi] = sys.alloc_zeroed(u8, scale_bytes);
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.k_scales[fi].ptr), self.k_scales[fi].?, scale_bytes, s));
+                cp.v_scales[fi] = sys.alloc_zeroed(u8, scale_bytes);
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.v_scales[fi].ptr), self.v_scales[fi].?, scale_bytes, s));
+            }
+        }
+
         if (self.dflash2.active) {
-            if (self.prefix_df2_kv) |p| self.dflash2.save_kv_rings_d2h(@ptrCast(p), self.stream);
+            const df2_b: usize = self.dflash2.total_kv_ring_bytes();
+            cp.df2_kv = sys.alloc_zeroed(u8, df2_b);
+            self.dflash2.save_kv_rings_d2h(@ptrCast(cp.df2_kv.ptr), s);
         }
         if (has_mtp and !self.dflash2.active) {
             if (self.d_mtp_prev_h) |pmh| {
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(&self.prefix_mtp_prev_h), @ptrCast(pmh), qw.hidden_dim * 4, self.stream));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(&cp.mtp_prev_h), @ptrCast(pmh), qw.hidden_dim * @sizeOf(f32), s));
             }
         }
-        sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
-        self.prefix_valid = true;
+
+        sys.check_cuda(cuda.le5090_cuda_stream_sync(s));
+        self.prefix_lru_clock += 1;
+        cp.last_used_tick = self.prefix_lru_clock;
+        cp.valid = true;
     }
 
-    fn try_restore_prefix(self: *Qwen38Engine, prompt: []const i32, need_mtp: bool) usize {
-        if (!self.prefix_valid or self.prefix_len == 0 or prompt.len <= self.prefix_len) return 0;
-        if (self.dflash2.active and !self.prefix_has_df2) return 0;
-        if (need_mtp and !self.dflash2.active and !self.prefix_has_mtp) return 0;
-        var i: usize = 0;
-        while (i < self.prefix_len) : (i += 1) {
-            if (prompt[i] != self.prefix_tokens[i]) return 0;
+    pub fn try_restore_prefix(self: *Qwen38Engine, prompt: []const i32, need_mtp: bool) usize {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (&self.prefix_slots, 0..) |*cp, i| {
+            if (!cp.valid or cp.len == 0 or prompt.len <= cp.len) continue;
+            if (self.dflash2.active and !cp.has_df2) continue;
+            if (need_mtp and !self.dflash2.active and !cp.has_mtp) continue;
+            if (!std.mem.eql(i32, prompt[0..cp.len], cp.tokens[0..cp.len])) continue;
+            if (cp.len > best_len) {
+                best_len = cp.len;
+                best_idx = i;
+            }
         }
-        const P: u32 = @intCast(self.prefix_len);
+        const idx = best_idx orelse {
+            self.prefix_cache_misses += 1;
+            return 0;
+        };
+        var cp = &self.prefix_slots[idx];
+        self.prefix_lru_clock += 1;
+        cp.last_used_tick = self.prefix_lru_clock;
+        self.prefix_cache_hits += 1;
+        const P: u32 = @intCast(cp.len);
+        const s = self.stream;
+
         self.cur_pos = P;
-        cuda.qwen38_set_pos(self.d_pos, @intCast(P), self.stream);
-        cuda.qwen38_set_pos(self.d_rope_delta, 0, self.stream);
-        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.gdn_conv_base, self.prefix_gdn_conv.?, @intCast(self.gdn_conv_block_bytes), self.stream));
-        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.gdn_rec_base, self.prefix_gdn_rec.?, @intCast(self.gdn_rec_block_bytes), self.stream));
-        if (self.dflash2.active) {
-            if (self.prefix_df2_kv) |p| self.dflash2.restore_kv_rings_h2d(@ptrCast(p), self.stream);
+        cuda.qwen38_set_pos(self.d_pos, @intCast(P), s);
+        cuda.qwen38_set_pos(self.d_rope_delta, 0, s);
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.gdn_conv_base, @ptrCast(cp.gdn_conv.ptr), @intCast(self.gdn_conv_block_bytes), s));
+        sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.gdn_rec_base, @ptrCast(cp.gdn_rec.ptr), @intCast(self.gdn_rec_block_bytes), s));
+        const restore_data: usize = @intCast(kv_layer_data_bytes(P, self.kv_format));
+        const restore_scales: usize = @intCast(kv_layer_scale_bytes(P, self.kv_format));
+        var fi: u32 = 0;
+        while (fi < qw.full_layer_count) : (fi += 1) {
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.k_caches[fi], @ptrCast(cp.k_data[fi].ptr), restore_data, s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.v_caches[fi], @ptrCast(cp.v_data[fi].ptr), restore_data, s));
+            if (self.kv_format != .bf16) {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.k_scales[fi].?, @ptrCast(cp.k_scales[fi].ptr), restore_scales, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.v_scales[fi].?, @ptrCast(cp.v_scales[fi].ptr), restore_scales, s));
+            }
+        }
+        if (self.dflash2.active and cp.df2_kv.len > 0) {
+            self.dflash2.restore_kv_rings_h2d(@ptrCast(cp.df2_kv.ptr), s);
         }
         if (need_mtp and !self.dflash2.active) {
             self.mtp_pos = P - 1;
-            cuda.qwen38_set_pos(self.d_mtp_pos, @intCast(P - 1), self.stream);
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_mtp_prev_h.?), @ptrCast(&self.prefix_mtp_prev_h), qw.hidden_dim * 4, self.stream));
-            self.h_tok_in[0] = prompt[P];
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
+            cuda.qwen38_set_pos(self.d_mtp_pos, @intCast(P - 1), s);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_mtp_prev_h.?), @ptrCast(&cp.mtp_prev_h), qw.hidden_dim * @sizeOf(f32), s));
+            self.h_tok_in[0] = prompt[cp.len];
+            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, s));
             self.run_mtp_forward(self.d_mtp_prev_h.?, null, 1, false);
         } else {
             self.mtp_pos = 0;
-            cuda.qwen38_set_pos(self.d_mtp_pos, 0, self.stream);
+            cuda.qwen38_set_pos(self.d_mtp_pos, 0, s);
         }
-        return self.prefix_len;
+        return cp.len;
     }
 
     pub fn prefill_and_sample_first(self: *Qwen38Engine, tokens: []const i32, feed_mtp: bool) i32 {
@@ -1486,7 +1616,6 @@ pub const Qwen38Engine = struct {
         sys.check(tokens.len > 0);
         sys.check(self.cur_pos + tokens.len <= self.max_seq);
         sys.check(pos3.len >= tokens.len * 3);
-        self.prefix_valid = false;
         self.upload_sample_cfg(false);
 
         var off: usize = 0;

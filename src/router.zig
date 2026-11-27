@@ -396,10 +396,12 @@ fn sync_prefix_stats(state: *RouterState, slots: *[max_routes]LoadedSlot) void {
                 state.stats[i].prefix_cache_slots_max = inkling2_engine_mod.prefix_checkpoints_max;
                 state.stats[i].prefix_cache_host_mb = ink.engine.prefix_cache_host_bytes() / (1024 * 1024);
             },
-            .qwen => {
-                state.stats[i].prefix_cache_slots_used = 0;
-                state.stats[i].prefix_cache_slots_max = 1;
-                state.stats[i].prefix_cache_host_mb = 0;
+            .qwen => |*q| {
+                state.stats[i].prefix_cache_hits = q.engine.prefix_cache_hits;
+                state.stats[i].prefix_cache_misses = q.engine.prefix_cache_misses;
+                state.stats[i].prefix_cache_slots_used = q.engine.prefix_cache_slots_used();
+                state.stats[i].prefix_cache_slots_max = engine_mod.prefix_max_slots;
+                state.stats[i].prefix_cache_host_mb = q.engine.prefix_cache_host_bytes() / (1024 * 1024);
             },
             .raon1 => |*r| {
                 state.stats[i].prefix_cache_hits = r.engine.prefix_cache_hits;
@@ -768,6 +770,7 @@ fn gpu_worker_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                     switch (slots[i]) {
                         .inkling2 => |*ink| ink.engine.clear_prefix_cache(),
                         .raon1 => |*rn| rn.engine.clear_prefix_cache(),
+                        .qwen => |*q| q.engine.clear_prefix_cache(),
                         else => {},
                     }
                 }
