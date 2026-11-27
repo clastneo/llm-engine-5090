@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.Management;
 using System.Net;
@@ -451,6 +452,328 @@ namespace LLMEngine5090App
         }
     }
 
+    internal static class UiTheme
+    {
+        public static readonly Color BgWindow   = Color.FromArgb(14, 17, 23);
+        public static readonly Color BgCard     = Color.FromArgb(22, 27, 36);
+        public static readonly Color BgSubtle   = Color.FromArgb(30, 37, 50);
+        public static readonly Color BorderCard = Color.FromArgb(42, 50, 66);
+        public static readonly Color BorderAct  = Color.FromArgb(56, 189, 248);
+
+        public static readonly Color TextPrimary   = Color.FromArgb(241, 245, 249);
+        public static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);
+        public static readonly Color TextMuted     = Color.FromArgb(100, 116, 139);
+
+        public static readonly Color AccentBlue   = Color.FromArgb(37, 99, 235);
+        public static readonly Color AccentGreen  = Color.FromArgb(22, 163, 74);
+        public static readonly Color AccentCyan   = Color.FromArgb(56, 189, 248);
+        public static readonly Color AccentAmber  = Color.FromArgb(245, 158, 11);
+        public static readonly Color DangerFill   = Color.FromArgb(153, 27, 27);
+        public static readonly Color DangerSoft   = Color.FromArgb(58, 30, 36);
+        public static readonly Color DangerBorder = Color.FromArgb(127, 46, 56);
+        public static readonly Color DangerText   = Color.FromArgb(252, 165, 165);
+
+        public static readonly string UiFont   = PickFont(new string[] { "Pretendard", "Malgun Gothic", "Segoe UI" }, "Malgun Gothic");
+        public static readonly string MonoFont = PickFont(new string[] { "Cascadia Mono", "Consolas", "Courier New" }, "Consolas");
+
+        private static string PickFont(string[] candidates, string fallback)
+        {
+            try
+            {
+                using (InstalledFontCollection ifc = new InstalledFontCollection())
+                {
+                    foreach (string name in candidates)
+                    {
+                        foreach (FontFamily ff in ifc.Families)
+                        {
+                            if (string.Equals(ff.Name, name, StringComparison.OrdinalIgnoreCase))
+                                return ff.Name;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        public static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            GraphicsPath gp = new GraphicsPath();
+            int d = Math.Max(2, radius * 2);
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            gp.AddArc(r.X, r.Y, d, d, 180, 90);
+            gp.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            gp.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            gp.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            gp.CloseFigure();
+            return gp;
+        }
+
+        public static Color Blend(Color a, Color b, double t)
+        {
+            int r = (int)Math.Round(a.R + (b.R - a.R) * t);
+            int g = (int)Math.Round(a.G + (b.G - a.G) * t);
+            int bl = (int)Math.Round(a.B + (b.B - a.B) * t);
+            return Color.FromArgb(Math.Max(0, Math.Min(255, r)), Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, bl)));
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int dark = 1;
+                if (DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal sealed class RoundedCard : Panel
+    {
+        public int Radius = 10;
+        public Color FillColor = UiTheme.BgCard;
+        public Color BorderColor = UiTheme.BorderCard;
+
+        public RoundedCard()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = UiTheme.BgWindow;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (SolidBrush bg = new SolidBrush(Parent != null ? Parent.BackColor : UiTheme.BgWindow))
+            {
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath gp = UiTheme.RoundedRect(rect, Radius))
+            using (SolidBrush br = new SolidBrush(FillColor))
+            using (Pen pen = new Pen(BorderColor, 1f))
+            {
+                e.Graphics.FillPath(br, gp);
+                e.Graphics.DrawPath(pen, gp);
+            }
+        }
+    }
+
+    internal sealed class ModernButton : Control
+    {
+        public int Radius = 8;
+        public Color FillColor = UiTheme.BgSubtle;
+        public Color BorderColor = UiTheme.BorderCard;
+        public Color ActiveBorderColor = UiTheme.BorderAct;
+        public bool IsActive = false;
+
+        private bool _hover;
+        private bool _down;
+
+        public ModernButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, true);
+            Cursor = Cursors.Hand;
+            ForeColor = UiTheme.TextPrimary;
+            TabStop = false;
+        }
+
+        public void SetActive(bool active)
+        {
+            if (IsActive != active)
+            {
+                IsActive = active;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (SolidBrush bg = new SolidBrush(Parent != null ? Parent.BackColor : UiTheme.BgWindow))
+            {
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            Color fill = FillColor;
+            Color border = IsActive ? ActiveBorderColor : BorderColor;
+            Color fg = ForeColor;
+
+            if (!Enabled)
+            {
+                fill = UiTheme.Blend(FillColor, UiTheme.BgWindow, 0.45);
+                fg = UiTheme.TextMuted;
+                border = UiTheme.Blend(BorderColor, UiTheme.BgWindow, 0.45);
+            }
+            else if (IsActive)
+            {
+                fill = UiTheme.Blend(FillColor, UiTheme.AccentCyan, _hover ? 0.22 : 0.14);
+                fg = Color.White;
+            }
+            else if (_down)
+            {
+                fill = UiTheme.Blend(FillColor, Color.Black, 0.18);
+            }
+            else if (_hover)
+            {
+                fill = UiTheme.Blend(FillColor, Color.White, 0.09);
+                border = UiTheme.Blend(BorderColor, Color.White, 0.16);
+            }
+
+            using (GraphicsPath gp = UiTheme.RoundedRect(rect, Radius))
+            using (SolidBrush br = new SolidBrush(fill))
+            using (Pen pen = new Pen(border, IsActive ? 1.5f : 1f))
+            {
+                e.Graphics.FillPath(br, gp);
+                e.Graphics.DrawPath(pen, gp);
+            }
+
+            TextRenderer.DrawText(
+                e.Graphics,
+                Text,
+                Font,
+                ClientRectangle,
+                fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    internal sealed class StatusPill : Control
+    {
+        public Color PillFill = Color.FromArgb(20, 83, 45);
+        public Color PillBorder = Color.FromArgb(34, 197, 94);
+        public Color DotColor = Color.FromArgb(74, 222, 128);
+        public int Radius = 12;
+
+        public StatusPill()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            ForeColor = Color.FromArgb(220, 252, 231);
+        }
+
+        public void SetState(string text, Color fill, Color border, Color dot, Color fg)
+        {
+            Text = text;
+            PillFill = fill;
+            PillBorder = border;
+            DotColor = dot;
+            ForeColor = fg;
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (SolidBrush bg = new SolidBrush(Parent != null ? Parent.BackColor : UiTheme.BgCard))
+            {
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath gp = UiTheme.RoundedRect(rect, Height / 2))
+            using (SolidBrush br = new SolidBrush(PillFill))
+            using (Pen pen = new Pen(PillBorder, 1f))
+            {
+                e.Graphics.FillPath(br, gp);
+                e.Graphics.DrawPath(pen, gp);
+            }
+
+            int dotD = Math.Max(6, Height / 4);
+            int dotX = Math.Max(10, Height / 3);
+            int dotY = (Height - dotD) / 2;
+            using (SolidBrush db = new SolidBrush(DotColor))
+            {
+                e.Graphics.FillEllipse(db, dotX, dotY, dotD, dotD);
+            }
+
+            Rectangle textRect = new Rectangle(dotX + dotD + 4, 0, Width - (dotX + dotD + 10), Height);
+            TextRenderer.DrawText(
+                e.Graphics,
+                Text,
+                Font,
+                textRect,
+                ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    internal sealed class RoundedVramBar : Control
+    {
+        public double Ratio = 0.0;
+        public Color TrackColor = Color.FromArgb(35, 42, 56);
+        public Color BarColor = UiTheme.AccentCyan;
+
+        public RoundedVramBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public void SetProgress(double ratio, Color color)
+        {
+            Ratio = Math.Max(0.0, Math.Min(1.0, ratio));
+            BarColor = color;
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (SolidBrush bg = new SolidBrush(Parent != null ? Parent.BackColor : UiTheme.BgCard))
+            {
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int r = Math.Max(3, Height / 2);
+            Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath gp = UiTheme.RoundedRect(track, r))
+            using (SolidBrush tb = new SolidBrush(TrackColor))
+            {
+                e.Graphics.FillPath(tb, gp);
+                int fw = (int)Math.Round(Width * Ratio);
+                if (fw > 2)
+                {
+                    e.Graphics.SetClip(gp);
+                    Rectangle fillRect = new Rectangle(0, 0, fw, Height);
+                    using (GraphicsPath fp = UiTheme.RoundedRect(fillRect, r))
+                    using (SolidBrush fb = new SolidBrush(BarColor))
+                    {
+                        e.Graphics.FillPath(fb, fp);
+                    }
+                    e.Graphics.ResetClip();
+                }
+            }
+        }
+    }
+
     internal sealed class ControlForm : Form
     {
         private readonly AppConfig _cfg;
@@ -460,23 +783,24 @@ namespace LLMEngine5090App
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miToggle;
+        private readonly float _scale;
 
-        private readonly Label _lblBadge;
+        private readonly StatusPill _pillBadge;
         private readonly Label _lblModel;
         private readonly Label _lblVram;
-        private readonly Panel _vramBarFill;
-        private readonly Panel _vramBarBg;
+        private readonly RoundedVramBar _vramBar;
         private readonly Label _lblActionMsg;
 
-        private readonly Button _btnStart;
-        private readonly Button _btnStop;
-        private readonly Button _btnOpenUi;
-        private readonly Button _btnCopyApi;
+        private readonly ModernButton _btnStart;
+        private readonly ModernButton _btnStop;
+        private readonly ModernButton _btnOpenUi;
+        private readonly ModernButton _btnCopyApi;
 
-        private readonly Button _btnInk;
-        private readonly Button _btnQ38;
-        private readonly Button _btnRaon;
-        private readonly Button _btnUnload;
+        private readonly ModernButton _btnInk;
+        private readonly ModernButton _btnQ38;
+        private readonly ModernButton _btnRaonNv4;
+        private readonly ModernButton _btnRaonFp8;
+        private readonly ModernButton _btnUnload;
 
         private readonly ComboBox _cmbPreload;
         private readonly CheckBox _chkAutoStart;
@@ -486,139 +810,174 @@ namespace LLMEngine5090App
         private bool _allowExit;
         private volatile bool _pollInFlight;
 
+        private int S(int px) { return (int)Math.Round(px * _scale); }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UiTheme.ApplyDarkTitleBar(Handle);
+        }
+
         public ControlForm(AppConfig cfg, RouterController ctrl, bool startMinimized)
         {
             _cfg = cfg;
             _ctrl = ctrl;
 
+            using (Graphics g = CreateGraphics())
+            {
+                _scale = Math.Max(1.0f, g.DpiX / 96.0f);
+            }
+
             _appIcon = LoadAppIcon();
             Text = "LLM Engine 5090";
             Icon = _appIcon;
+            AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(460, 404);
-            BackColor = Color.FromArgb(18, 20, 26);
-            ForeColor = Color.FromArgb(238, 241, 247);
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            ClientSize = new Size(S(480), S(496));
+            BackColor = UiTheme.BgWindow;
+            ForeColor = UiTheme.TextPrimary;
+            Font = new Font(UiTheme.UiFont, 9.5f, FontStyle.Regular);
+            DoubleBuffered = true;
 
-            // Header panel
-            Panel header = new Panel();
-            header.SetBounds(16, 14, 428, 66);
-            header.BackColor = Color.FromArgb(26, 30, 40);
+            int pad = S(16);
+            int cardW = S(448);
+
+            // 1. Header Card
+            RoundedCard header = new RoundedCard();
+            header.Radius = S(10);
+            header.SetBounds(pad, S(14), cardW, S(68));
             Controls.Add(header);
 
             Label lblTitle = new Label();
             lblTitle.Text = "LLM Engine 5090";
-            lblTitle.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
-            lblTitle.ForeColor = Color.White;
-            lblTitle.SetBounds(14, 10, 250, 26);
+            lblTitle.BackColor = UiTheme.BgCard;
+            lblTitle.Font = new Font(UiTheme.UiFont, 12.5f, FontStyle.Bold);
+            lblTitle.ForeColor = UiTheme.TextPrimary;
+            lblTitle.SetBounds(S(16), S(11), S(270), S(26));
             header.Controls.Add(lblTitle);
 
             Label lblSub = new Label();
             lblSub.Text = "RTX 5090 Blackwell Local Router  ·  :" + _cfg.Port;
-            lblSub.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-            lblSub.ForeColor = Color.FromArgb(156, 166, 184);
-            lblSub.SetBounds(15, 38, 280, 20);
+            lblSub.BackColor = UiTheme.BgCard;
+            lblSub.Font = new Font(UiTheme.UiFont, 8.5f, FontStyle.Regular);
+            lblSub.ForeColor = UiTheme.TextSecondary;
+            lblSub.SetBounds(S(16), S(39), S(300), S(20));
             header.Controls.Add(lblSub);
 
-            _lblBadge = new Label();
-            _lblBadge.Text = "CHECKING";
-            _lblBadge.Font = new Font("Consolas", 9f, FontStyle.Bold);
-            _lblBadge.TextAlign = ContentAlignment.MiddleCenter;
-            _lblBadge.SetBounds(326, 19, 88, 28);
-            _lblBadge.BackColor = Color.FromArgb(55, 62, 78);
-            _lblBadge.ForeColor = Color.FromArgb(220, 226, 238);
-            header.Controls.Add(_lblBadge);
+            _pillBadge = new StatusPill();
+            _pillBadge.Font = new Font(UiTheme.MonoFont, 8.5f, FontStyle.Bold);
+            _pillBadge.SetBounds(S(332), S(20), S(100), S(28));
+            _pillBadge.SetState("CHECKING", UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextSecondary, UiTheme.TextPrimary);
+            header.Controls.Add(_pillBadge);
 
-            // Status / VRAM card
-            Panel statusCard = new Panel();
-            statusCard.SetBounds(16, 92, 428, 72);
-            statusCard.BackColor = Color.FromArgb(26, 30, 40);
+            // 2. Status / VRAM Card
+            RoundedCard statusCard = new RoundedCard();
+            statusCard.Radius = S(10);
+            statusCard.SetBounds(pad, S(92), cardW, S(74));
             Controls.Add(statusCard);
 
             _lblModel = new Label();
             _lblModel.Text = "활성 모델: 확인 중...";
-            _lblModel.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            _lblModel.ForeColor = Color.FromArgb(236, 240, 248);
-            _lblModel.SetBounds(14, 10, 240, 22);
+            _lblModel.BackColor = UiTheme.BgCard;
+            _lblModel.Font = new Font(UiTheme.UiFont, 9.5f, FontStyle.Bold);
+            _lblModel.ForeColor = UiTheme.TextPrimary;
+            _lblModel.SetBounds(S(16), S(13), S(254), S(22));
             statusCard.Controls.Add(_lblModel);
 
             _lblVram = new Label();
             _lblVram.Text = "VRAM -- / 32.0 GiB";
-            _lblVram.Font = new Font("Consolas", 9f, FontStyle.Regular);
-            _lblVram.ForeColor = Color.FromArgb(168, 179, 198);
-            _lblVram.TextAlign = ContentAlignment.TopRight;
-            _lblVram.SetBounds(254, 12, 160, 20);
+            _lblVram.BackColor = UiTheme.BgCard;
+            _lblVram.Font = new Font(UiTheme.MonoFont, 8.8f, FontStyle.Regular);
+            _lblVram.ForeColor = UiTheme.TextSecondary;
+            _lblVram.TextAlign = ContentAlignment.MiddleRight;
+            _lblVram.SetBounds(S(272), S(13), S(160), S(22));
             statusCard.Controls.Add(_lblVram);
 
-            _vramBarBg = new Panel();
-            _vramBarBg.SetBounds(14, 42, 400, 14);
-            _vramBarBg.BackColor = Color.FromArgb(40, 46, 60);
-            statusCard.Controls.Add(_vramBarBg);
+            _vramBar = new RoundedVramBar();
+            _vramBar.SetBounds(S(16), S(45), S(416), S(12));
+            statusCard.Controls.Add(_vramBar);
 
-            _vramBarFill = new Panel();
-            _vramBarFill.SetBounds(0, 0, 0, 14);
-            _vramBarFill.BackColor = Color.FromArgb(56, 189, 248);
-            _vramBarBg.Controls.Add(_vramBarFill);
-
-            // Primary Start / Stop / UI buttons
-            _btnStart = MakeButton("▶ 엔진 시작", 16, 176, 136, 38, Color.FromArgb(22, 163, 74), Color.White);
+            // 3. Primary Actions Row
+            int btnGap = S(10);
+            int btnW3 = (cardW - btnGap * 2) / 3;
+            _btnStart = MakeButton("엔진 시작", pad, S(178), btnW3, S(38), UiTheme.AccentGreen, Color.FromArgb(34, 197, 94), Color.White);
             _btnStart.Click += delegate { TriggerStartRouter(); };
             Controls.Add(_btnStart);
 
-            _btnStop = MakeButton("■ 엔진 중지", 162, 176, 136, 38, Color.FromArgb(185, 28, 28), Color.White);
+            _btnStop = MakeButton("엔진 중지", pad + btnW3 + btnGap, S(178), btnW3, S(38), UiTheme.DangerFill, UiTheme.DangerBorder, Color.White);
             _btnStop.Click += delegate { TriggerStopRouter(); };
             Controls.Add(_btnStop);
 
-            _btnOpenUi = MakeButton("🌐 웹 UI", 308, 176, 136, 38, Color.FromArgb(37, 99, 235), Color.White);
+            _btnOpenUi = MakeButton("웹 UI 열기", pad + (btnW3 + btnGap) * 2, S(178), cardW - (btnW3 + btnGap) * 2, S(38), UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
             _btnOpenUi.Click += delegate { OpenBrowser(_ctrl.UiUrl); };
             Controls.Add(_btnOpenUi);
 
-            // Quick Model Switch label
+            // 4. Quick Model Switch Card (2x2 models + Unload)
+            RoundedCard quickCard = new RoundedCard();
+            quickCard.Radius = S(10);
+            quickCard.SetBounds(pad, S(228), cardW, S(140));
+            Controls.Add(quickCard);
+
             Label lblQuick = new Label();
             lblQuick.Text = "빠른 모델 전환 / VRAM 제어";
-            lblQuick.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            lblQuick.ForeColor = Color.FromArgb(156, 166, 184);
-            lblQuick.SetBounds(18, 224, 240, 18);
-            Controls.Add(lblQuick);
+            lblQuick.BackColor = UiTheme.BgCard;
+            lblQuick.Font = new Font(UiTheme.UiFont, 8.5f, FontStyle.Bold);
+            lblQuick.ForeColor = UiTheme.TextSecondary;
+            lblQuick.SetBounds(S(16), S(11), S(240), S(18));
+            quickCard.Controls.Add(lblQuick);
 
-            _btnInk = MakeButton("Inkling-2-Mini", 16, 246, 102, 32, Color.FromArgb(36, 42, 56), Color.FromArgb(232, 236, 244));
-            _btnInk.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"inkling-2-mini\"}", "Inkling-2-Mini 로딩 중..."); };
-            Controls.Add(_btnInk);
-
-            _btnQ38 = MakeButton("Qwen3.8-27B", 124, 246, 102, 32, Color.FromArgb(36, 42, 56), Color.FromArgb(232, 236, 244));
-            _btnQ38.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"qwen3.8-27b\"}", "Qwen3.8-27B 로딩 중..."); };
-            Controls.Add(_btnQ38);
-
-            _btnRaon = MakeButton("Raon-1-mini", 232, 246, 102, 32, Color.FromArgb(36, 42, 56), Color.FromArgb(232, 236, 244));
-            _btnRaon.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini\"}", "Raon-1-mini 로딩 중..."); };
-            Controls.Add(_btnRaon);
-
-            _btnUnload = MakeButton("VRAM 해제", 340, 246, 104, 32, Color.FromArgb(52, 42, 44), Color.FromArgb(252, 165, 165));
+            _btnUnload = MakeButton("VRAM 해제", S(338), S(8), S(94), S(24), UiTheme.DangerSoft, UiTheme.DangerBorder, UiTheme.DangerText);
+            _btnUnload.Font = new Font(UiTheme.UiFont, 8.2f, FontStyle.Bold);
+            _btnUnload.Radius = S(6);
             _btnUnload.Click += delegate { TriggerApiAction("/v1/router/unload", "{}", "VRAM 언로드 중..."); };
-            Controls.Add(_btnUnload);
+            quickCard.Controls.Add(_btnUnload);
 
-            // Settings Panel
-            Panel cfgPanel = new Panel();
-            cfgPanel.SetBounds(16, 290, 428, 72);
-            cfgPanel.BackColor = Color.FromArgb(26, 30, 40);
+            int mPad = S(16);
+            int mGap = S(8);
+            int mW = (cardW - mPad * 2 - mGap) / 2;
+            int mH = S(38);
+
+            _btnInk = MakeButton("Inkling-2-Mini · NV4", mPad, S(40), mW, mH, UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            _btnInk.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"inkling-2-mini\"}", "Inkling-2-Mini 로딩 중..."); };
+            quickCard.Controls.Add(_btnInk);
+
+            _btnQ38 = MakeButton("Qwen3.8-27B · NV4", mPad + mW + mGap, S(40), mW, mH, UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            _btnQ38.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"qwen3.8-27b\"}", "Qwen3.8-27B 로딩 중..."); };
+            quickCard.Controls.Add(_btnQ38);
+
+            _btnRaonNv4 = MakeButton("Raon-1-Mini · NV4", mPad, S(40) + mH + mGap, mW, mH, UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            _btnRaonNv4.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini-nvfp4\"}", "Raon-1-Mini NVFP4 로딩 중..."); };
+            quickCard.Controls.Add(_btnRaonNv4);
+
+            _btnRaonFp8 = MakeButton("Raon-1-Mini · FP8", mPad + mW + mGap, S(40) + mH + mGap, mW, mH, UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            _btnRaonFp8.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini\"}", "Raon-1-Mini FP8 로딩 중..."); };
+            quickCard.Controls.Add(_btnRaonFp8);
+
+            // 5. Settings Card
+            RoundedCard cfgPanel = new RoundedCard();
+            cfgPanel.Radius = S(10);
+            cfgPanel.SetBounds(pad, S(380), cardW, S(74));
             Controls.Add(cfgPanel);
 
             Label lblPre = new Label();
-            lblPre.Text = "기본 시작 모델:";
-            lblPre.ForeColor = Color.FromArgb(180, 190, 206);
-            lblPre.SetBounds(12, 13, 102, 22);
+            lblPre.Text = "기본 시작 모델";
+            lblPre.BackColor = UiTheme.BgCard;
+            lblPre.Font = new Font(UiTheme.UiFont, 8.8f, FontStyle.Regular);
+            lblPre.ForeColor = UiTheme.TextSecondary;
+            lblPre.SetBounds(S(16), S(14), S(94), S(22));
             cfgPanel.Controls.Add(lblPre);
 
             _cmbPreload = new ComboBox();
             _cmbPreload.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbPreload.Items.AddRange(new object[] { "inkling-2-mini", "qwen3.8-27b", "raon-1-mini", "none" });
+            _cmbPreload.Font = new Font(UiTheme.MonoFont, 8.8f, FontStyle.Regular);
+            _cmbPreload.Items.AddRange(new object[] { "inkling-2-mini", "qwen3.8-27b", "raon-1-mini-nvfp4", "raon-1-mini", "none" });
             _cmbPreload.SelectedItem = _cmbPreload.Items.Contains(_cfg.Preload) ? _cfg.Preload : "inkling-2-mini";
-            _cmbPreload.BackColor = Color.FromArgb(36, 42, 56);
-            _cmbPreload.ForeColor = Color.White;
+            _cmbPreload.BackColor = UiTheme.BgSubtle;
+            _cmbPreload.ForeColor = UiTheme.TextPrimary;
             _cmbPreload.FlatStyle = FlatStyle.Flat;
-            _cmbPreload.SetBounds(116, 10, 146, 24);
+            _cmbPreload.SetBounds(S(114), S(11), S(162), S(26));
             _cmbPreload.SelectedIndexChanged += delegate
             {
                 if (_cmbPreload.SelectedItem != null)
@@ -629,8 +988,9 @@ namespace LLMEngine5090App
             };
             cfgPanel.Controls.Add(_cmbPreload);
 
-            _btnCopyApi = MakeButton("API 복사", 272, 9, 70, 26, Color.FromArgb(38, 46, 62), Color.FromArgb(215, 224, 238));
-            _btnCopyApi.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _btnCopyApi = MakeButton("API 복사", S(284), S(10), S(74), S(26), UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            _btnCopyApi.Font = new Font(UiTheme.UiFont, 8.3f, FontStyle.Regular);
+            _btnCopyApi.Radius = S(6);
             _btnCopyApi.Click += delegate
             {
                 try
@@ -642,16 +1002,19 @@ namespace LLMEngine5090App
             };
             cfgPanel.Controls.Add(_btnCopyApi);
 
-            Button btnLogs = MakeButton("로그", 348, 9, 68, 26, Color.FromArgb(38, 46, 62), Color.FromArgb(215, 224, 238));
-            btnLogs.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            ModernButton btnLogs = MakeButton("로그", S(364), S(10), S(68), S(26), UiTheme.BgSubtle, UiTheme.BorderCard, UiTheme.TextPrimary);
+            btnLogs.Font = new Font(UiTheme.UiFont, 8.3f, FontStyle.Regular);
+            btnLogs.Radius = S(6);
             btnLogs.Click += delegate { ShowLogsDialog(); };
             cfgPanel.Controls.Add(btnLogs);
 
             _chkAutoStart = new CheckBox();
             _chkAutoStart.Text = "Windows 로그인 시 트레이로 자동 실행";
-            _chkAutoStart.ForeColor = Color.FromArgb(200, 210, 226);
+            _chkAutoStart.BackColor = UiTheme.BgCard;
+            _chkAutoStart.Font = new Font(UiTheme.UiFont, 8.8f, FontStyle.Regular);
+            _chkAutoStart.ForeColor = UiTheme.TextSecondary;
             _chkAutoStart.AutoSize = true;
-            _chkAutoStart.Location = new Point(14, 44);
+            _chkAutoStart.Location = new Point(S(16), S(45));
             _chkAutoStart.Checked = StartupManager.IsAutoStartEnabled();
             _chkAutoStart.CheckedChanged += delegate
             {
@@ -660,16 +1023,18 @@ namespace LLMEngine5090App
             };
             cfgPanel.Controls.Add(_chkAutoStart);
 
-            // Footer status + Exit button
+            // 6. Footer status + Exit button
             _lblActionMsg = new Label();
             _lblActionMsg.Text = "창을 닫으면 트레이에서 계속 실행됩니다.";
-            _lblActionMsg.Font = new Font("Segoe UI", 8.3f, FontStyle.Regular);
-            _lblActionMsg.ForeColor = Color.FromArgb(140, 152, 172);
-            _lblActionMsg.SetBounds(18, 374, 305, 20);
+            _lblActionMsg.BackColor = UiTheme.BgWindow;
+            _lblActionMsg.Font = new Font(UiTheme.UiFont, 8.3f, FontStyle.Regular);
+            _lblActionMsg.ForeColor = UiTheme.TextMuted;
+            _lblActionMsg.SetBounds(S(18), S(464), S(322), S(20));
             Controls.Add(_lblActionMsg);
 
-            Button btnQuitAll = MakeButton("엔진 끄고 종료", 330, 369, 114, 26, Color.FromArgb(62, 34, 38), Color.FromArgb(252, 165, 165));
-            btnQuitAll.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            ModernButton btnQuitAll = MakeButton("엔진 끄고 종료", S(346), S(460), S(118), S(26), UiTheme.DangerSoft, UiTheme.DangerBorder, UiTheme.DangerText);
+            btnQuitAll.Font = new Font(UiTheme.UiFont, 8.3f, FontStyle.Bold);
+            btnQuitAll.Radius = S(6);
             btnQuitAll.Click += delegate { StopAndExit(); };
             Controls.Add(btnQuitAll);
 
@@ -698,14 +1063,17 @@ namespace LLMEngine5090App
                 else TriggerStartRouter();
             };
 
-            ToolStripMenuItem miInk = new ToolStripMenuItem("모델 전환: Inkling-2-Mini");
+            ToolStripMenuItem miInk = new ToolStripMenuItem("모델 전환: Inkling-2-Mini (NV4)");
             miInk.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"inkling-2-mini\"}", "Inkling-2-Mini 로딩 중..."); };
 
-            ToolStripMenuItem miQ38 = new ToolStripMenuItem("모델 전환: Qwen3.8-27B");
+            ToolStripMenuItem miQ38 = new ToolStripMenuItem("모델 전환: Qwen3.8-27B (NV4)");
             miQ38.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"qwen3.8-27b\"}", "Qwen3.8-27B 로딩 중..."); };
 
-            ToolStripMenuItem miRaon = new ToolStripMenuItem("모델 전환: Raon-1-mini");
-            miRaon.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini\"}", "Raon-1-mini 로딩 중..."); };
+            ToolStripMenuItem miRaonNv4 = new ToolStripMenuItem("모델 전환: Raon-1-Mini (NV4)");
+            miRaonNv4.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini-nvfp4\"}", "Raon-1-Mini NVFP4 로딩 중..."); };
+
+            ToolStripMenuItem miRaonFp8 = new ToolStripMenuItem("모델 전환: Raon-1-Mini (FP8)");
+            miRaonFp8.Click += delegate { TriggerApiAction("/v1/router/preload", "{\"model\":\"raon-1-mini\"}", "Raon-1-Mini FP8 로딩 중..."); };
 
             ToolStripMenuItem miUnload = new ToolStripMenuItem("VRAM 해제 (0 GB 대기)");
             miUnload.Click += delegate { TriggerApiAction("/v1/router/unload", "{}", "VRAM 언로드 중..."); };
@@ -728,7 +1096,8 @@ namespace LLMEngine5090App
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miInk);
             menu.Items.Add(miQ38);
-            menu.Items.Add(miRaon);
+            menu.Items.Add(miRaonNv4);
+            menu.Items.Add(miRaonFp8);
             menu.Items.Add(miUnload);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miExitKeep);
@@ -776,17 +1145,16 @@ namespace LLMEngine5090App
             });
         }
 
-        private static Button MakeButton(string text, int x, int y, int w, int h, Color bg, Color fg)
+        private ModernButton MakeButton(string text, int x, int y, int w, int h, Color bg, Color border, Color fg)
         {
-            Button b = new Button();
+            ModernButton b = new ModernButton();
             b.Text = text;
             b.SetBounds(x, y, w, h);
-            b.BackColor = bg;
+            b.FillColor = bg;
+            b.BorderColor = border;
             b.ForeColor = fg;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.Cursor = Cursors.Hand;
-            b.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            b.Radius = S(8);
+            b.Font = new Font(UiTheme.UiFont, 9f, FontStyle.Bold);
             return b;
         }
 
@@ -842,13 +1210,17 @@ namespace LLMEngine5090App
             _btnStop.Enabled = !busy;
             _btnInk.Enabled = !busy;
             _btnQ38.Enabled = !busy;
-            _btnRaon.Enabled = !busy;
+            _btnRaonNv4.Enabled = !busy;
+            _btnRaonFp8.Enabled = !busy;
             _btnUnload.Enabled = !busy;
             if (!string.IsNullOrEmpty(statusBadge))
             {
-                _lblBadge.Text = statusBadge;
-                _lblBadge.BackColor = Color.FromArgb(180, 120, 20);
-                _lblBadge.ForeColor = Color.White;
+                _pillBadge.SetState(
+                    statusBadge,
+                    Color.FromArgb(69, 46, 12),
+                    Color.FromArgb(217, 119, 6),
+                    Color.FromArgb(251, 191, 36),
+                    Color.FromArgb(254, 243, 199));
             }
         }
 
@@ -972,19 +1344,29 @@ namespace LLMEngine5090App
                     ? "Dual Co-Res"
                     : (!string.IsNullOrEmpty(st.ActiveModel) ? st.ActiveModel : "Standby (0 GB)");
 
-                _lblBadge.Text = "LIVE";
-                _lblBadge.BackColor = Color.FromArgb(22, 163, 74);
-                _lblBadge.ForeColor = Color.White;
+                _pillBadge.SetState(
+                    "LIVE",
+                    Color.FromArgb(20, 64, 38),
+                    Color.FromArgb(34, 197, 94),
+                    Color.FromArgb(74, 222, 128),
+                    Color.FromArgb(220, 252, 231));
                 _lblModel.Text = "활성 모델: " + act;
                 _lblVram.Text = string.Format("VRAM {0:0.0} / {1:0.0} GiB", usedG, totG);
 
                 double ratio = Math.Min(1.0, Math.Max(0.0, (double)st.VramUsedMb / Math.Max(st.VramTotalMb, 1)));
-                _vramBarFill.Width = (int)(_vramBarBg.Width * ratio);
-                _vramBarFill.BackColor = ratio > 0.90 ? Color.FromArgb(245, 158, 11) : Color.FromArgb(56, 189, 248);
+                _vramBar.SetProgress(ratio, ratio > 0.88 ? UiTheme.AccentAmber : UiTheme.AccentCyan);
 
-                _btnStart.Text = "↻ 재시작";
-                _btnStart.BackColor = Color.FromArgb(37, 99, 235);
-                _miToggle.Text = "■ 엔진 중지";
+                _btnInk.SetActive(string.Equals(st.ActiveModel, "inkling-2-mini", StringComparison.OrdinalIgnoreCase));
+                _btnQ38.SetActive(string.Equals(st.ActiveModel, "qwen3.8-27b", StringComparison.OrdinalIgnoreCase));
+                _btnRaonNv4.SetActive(string.Equals(st.ActiveModel, "raon-1-mini-nvfp4", StringComparison.OrdinalIgnoreCase));
+                _btnRaonFp8.SetActive(string.Equals(st.ActiveModel, "raon-1-mini", StringComparison.OrdinalIgnoreCase));
+
+                _btnStart.Text = "재시작";
+                _btnStart.FillColor = UiTheme.AccentBlue;
+                _btnStart.BorderColor = Color.FromArgb(59, 130, 246);
+                _btnStart.Invalidate();
+
+                _miToggle.Text = "엔진 중지";
                 _miStatus.Text = string.Format("LIVE · {0} · {1:0.0}/{2:0.0} GiB", act, usedG, totG);
 
                 string tip = string.Format("LLM Engine 5090 (:{0}) - {1} ({2:0.0}G)", _cfg.Port, act, usedG);
@@ -993,16 +1375,27 @@ namespace LLMEngine5090App
             }
             else
             {
-                _lblBadge.Text = "OFFLINE";
-                _lblBadge.BackColor = Color.FromArgb(72, 80, 96);
-                _lblBadge.ForeColor = Color.FromArgb(220, 226, 236);
+                _pillBadge.SetState(
+                    "OFFLINE",
+                    UiTheme.BgSubtle,
+                    UiTheme.BorderCard,
+                    UiTheme.TextMuted,
+                    UiTheme.TextSecondary);
                 _lblModel.Text = "활성 모델: 중지됨";
                 _lblVram.Text = "VRAM 0.0 / 32.0 GiB";
-                _vramBarFill.Width = 0;
+                _vramBar.SetProgress(0.0, UiTheme.AccentCyan);
 
-                _btnStart.Text = "▶ 엔진 시작";
-                _btnStart.BackColor = Color.FromArgb(22, 163, 74);
-                _miToggle.Text = "▶ 엔진 시작";
+                _btnInk.SetActive(false);
+                _btnQ38.SetActive(false);
+                _btnRaonNv4.SetActive(false);
+                _btnRaonFp8.SetActive(false);
+
+                _btnStart.Text = "엔진 시작";
+                _btnStart.FillColor = UiTheme.AccentGreen;
+                _btnStart.BorderColor = Color.FromArgb(34, 197, 94);
+                _btnStart.Invalidate();
+
+                _miToggle.Text = "엔진 시작";
                 _miStatus.Text = "OFFLINE (클릭하여 시작)";
                 _tray.Text = "LLM Engine 5090 (:" + _cfg.Port + ") - Offline";
             }
@@ -1013,20 +1406,22 @@ namespace LLMEngine5090App
             Form f = new Form();
             f.Text = "LLM Engine 5090 Router Log";
             f.Icon = _appIcon;
-            f.Size = new Size(760, 460);
+            f.Size = new Size(S(760), S(460));
             f.StartPosition = FormStartPosition.CenterParent;
-            f.BackColor = Color.FromArgb(16, 18, 24);
-            f.ForeColor = Color.FromArgb(220, 228, 240);
+            f.BackColor = UiTheme.BgWindow;
+            f.ForeColor = UiTheme.TextPrimary;
+            f.HandleCreated += delegate { UiTheme.ApplyDarkTitleBar(f.Handle); };
 
             TextBox tb = new TextBox();
             tb.Multiline = true;
             tb.ReadOnly = true;
             tb.ScrollBars = ScrollBars.Both;
             tb.WordWrap = false;
+            tb.BorderStyle = BorderStyle.None;
             tb.Dock = DockStyle.Fill;
             tb.BackColor = Color.FromArgb(12, 14, 18);
             tb.ForeColor = Color.FromArgb(196, 214, 236);
-            tb.Font = new Font("Consolas", 9f);
+            tb.Font = new Font(UiTheme.MonoFont, 9f);
             tb.Text = _ctrl.ReadRecentLogs(120).Replace("\r\n", "\n").Replace("\n", "\r\n");
             tb.SelectionStart = tb.Text.Length;
             tb.ScrollToCaret();
@@ -1058,9 +1453,27 @@ namespace LLMEngine5090App
 
     internal static class Program
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        private static void EnableHighDpi()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (crisp native fonts on Win10/11 high-DPI displays)
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
+            EnableHighDpi();
             AppConfig cfg = AppConfig.Load();
             bool minimized = false;
             bool cmdStart = false;
