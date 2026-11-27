@@ -179,12 +179,26 @@ const JobKind = enum {
     cache_clear,
 };
 
+const ProfileOverride = struct {
+    has_mode: bool = false,
+    mode: constants.QuantMode = .fp8,
+    has_kv: bool = false,
+    kv_format: constants.KVFormat = .q4,
+    has_ctx: bool = false,
+    ctx: u32 = 0,
+
+    fn any(self: ProfileOverride) bool {
+        return self.has_mode or self.has_kv or self.has_ctx;
+    }
+};
+
 const Job = struct {
     valid: bool = false,
     kind: JobKind = .chat,
     cfd: c_int = -1,
     target_idx: usize = 0,
     has_target: bool = false,
+    profile: ProfileOverride = .{},
     enqueued_epoch: i64 = 0,
     body: []u8 = &.{},
     req_model: [256]u8 = @splat(0),
@@ -717,6 +731,7 @@ fn gpu_worker_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         switch (job.kind) {
             .preload => {
                 const t0 = sys.monotonic_ns();
+                apply_profile_override(state, &slots, job.target_idx, job.profile);
                 const ok = ensure_slot_loaded(state, &slots, job.target_idx);
                 const ms = (sys.monotonic_ns() - t0) / 1_000_000;
                 if (!ok) {
@@ -776,6 +791,7 @@ fn gpu_worker_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 };
 
                 const req_start_ns = sys.monotonic_ns();
+                apply_profile_override(state, &slots, target_idx, job.profile);
                 if (!ensure_slot_loaded(state, &slots, target_idx)) {
                     _ = inkling2_server_mod.send_http(job.cfd, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"Failed to load requested model\"}}");
                     continue;
@@ -1558,7 +1574,7 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
                 _ = sys.close(cfd);
                 continue;
             }
-            const tidx = find_route_idx(&state, req_model.?) orelse {
+            const resolved = resolve_route_profile(&state, req_model.?) orelse {
                 var eb: [512]u8 = undefined;
                 var ew = sys.BufWriter.init(&eb);
                 _ = ew.put_fmt("{{\"error\":{{\"message\":\"Unknown model '{s}'\"}}}}", .{req_model.?});
@@ -1567,18 +1583,19 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
                 continue;
             };
             job.kind = .preload;
-            job.target_idx = tidx;
+            job.target_idx = resolved.idx;
+            job.profile = resolved.profile;
             job.has_target = true;
         } else if (is_post and std.mem.eql(u8, req.path, "/v1/router/unload")) {
             job.kind = .unload;
             if (extract_json_string(req.body, "model", &model_buf)) |m| {
                 if (m.len > 0) {
-                    const tidx = find_route_idx(&state, m) orelse {
+                    const resolved = resolve_route_profile(&state, m) orelse {
                         _ = inkling2_server_mod.send_http(cfd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"Unknown model\"}}");
                         _ = sys.close(cfd);
                         continue;
                     };
-                    job.target_idx = tidx;
+                    job.target_idx = resolved.idx;
                     job.has_target = true;
                 }
             }
@@ -1592,7 +1609,7 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
             const is_chat = std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions");
             job.kind = if (is_chat) .chat else .completions;
             if (extract_json_string(req.body, "model", &model_buf)) |m| {
-                const tidx = find_route_idx(&state, m) orelse {
+                const resolved = resolve_route_profile(&state, m) orelse {
                     var eb: [512]u8 = undefined;
                     var ew = sys.BufWriter.init(&eb);
                     _ = ew.put_fmt("{{\"error\":{{\"message\":\"Unknown model '{s}'\"}}}}", .{m});
@@ -1600,7 +1617,8 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
                     _ = sys.close(cfd);
                     continue;
                 };
-                job.target_idx = tidx;
+                job.target_idx = resolved.idx;
+                job.profile = resolved.profile;
                 job.has_target = true;
                 @memcpy(job.req_model[0..m.len], m);
                 job.req_model_len = m.len;
@@ -1633,6 +1651,11 @@ pub fn run_router_server(cfg_in: RouterConfig) u8 {
     return 0;
 }
 
+const ResolvedRoute = struct {
+    idx: usize,
+    profile: ProfileOverride = .{},
+};
+
 fn find_route_idx(state: *RouterState, name: []const u8) ?usize {
     state.lock();
     defer state.unlock();
@@ -1641,6 +1664,86 @@ fn find_route_idx(state: *RouterState, name: []const u8) ?usize {
         if (state.cfg.routes[i].matches(name)) return i;
     }
     return null;
+}
+
+/// Resolves exact route names OR dynamic `<base>@<opt>-<opt>...` profiles (e.g. `inkling-2-mini@exact-fp8-128k`,
+/// `qwen3.8-27b@bf16-64k`, `raon-1-mini-nvfp4@bf16-256k`) so clients can independently select quant & context!
+fn resolve_route_profile(state: *RouterState, name: []const u8) ?ResolvedRoute {
+    if (find_route_idx(state, name)) |idx| {
+        return .{ .idx = idx };
+    }
+    const at = std.mem.indexOfScalar(u8, name, '@') orelse return null;
+    const base = name[0..at];
+    const spec = name[at + 1 ..];
+    if (base.len == 0 or spec.len == 0) return null;
+    const idx = find_route_idx(state, base) orelse return null;
+
+    var prof: ProfileOverride = .{};
+    var it = std.mem.splitScalar(u8, spec, '-');
+    var tok_count: usize = 0;
+    while (it.next()) |tok| {
+        if (tok.len == 0) continue;
+        tok_count += 1;
+        if (std.ascii.eqlIgnoreCase(tok, "exact")) {
+            prof.has_mode = true;
+            prof.mode = .exact;
+        } else if (std.ascii.eqlIgnoreCase(tok, "fp8w")) {
+            prof.has_mode = true;
+            prof.mode = .fp8;
+        } else if (std.ascii.eqlIgnoreCase(tok, "q4") or std.ascii.eqlIgnoreCase(tok, "q4kv")) {
+            prof.has_kv = true;
+            prof.kv_format = .q4;
+        } else if (std.ascii.eqlIgnoreCase(tok, "fp8") or std.ascii.eqlIgnoreCase(tok, "fp8kv")) {
+            prof.has_kv = true;
+            prof.kv_format = .fp8;
+        } else if (std.ascii.eqlIgnoreCase(tok, "bf16") or std.ascii.eqlIgnoreCase(tok, "bf16kv")) {
+            prof.has_kv = true;
+            prof.kv_format = .bf16;
+        } else if (tok.len >= 2 and (tok[tok.len - 1] == 'k' or tok[tok.len - 1] == 'K')) {
+            const k_val = std.fmt.parseInt(u32, tok[0 .. tok.len - 1], 10) catch return null;
+            if (k_val < 4 or k_val > 1024) return null;
+            prof.has_ctx = true;
+            prof.ctx = k_val * 1024;
+        } else {
+            return null;
+        }
+    }
+    if (tok_count == 0 or !prof.any()) return null;
+    return .{ .idx = idx, .profile = prof };
+}
+
+fn apply_profile_override(state: *RouterState, slots: *[max_routes]LoadedSlot, idx: usize, prof: ProfileOverride) void {
+    if (!prof.any()) return;
+    state.lock();
+    const r = &state.cfg.routes[idx];
+    var new_mode = if (prof.has_mode) prof.mode else r.mode;
+    var new_kv = if (prof.has_kv) prof.kv_format else r.kv_format;
+    var new_ctx = if (prof.has_ctx) prof.ctx else r.ctx;
+    if (r.arch == .qwen38) {
+        new_mode = .exact;
+        if (new_ctx > 262144) new_ctx = 262144;
+    } else if (r.arch == .raon1) {
+        if (new_kv == .q4) new_kv = .fp8;
+        if (new_ctx > 262144) new_ctx = 262144;
+    } else if (r.arch == .inkling2) {
+        if (new_ctx > 1048576) new_ctx = 1048576;
+    }
+    const changed = (new_mode != r.mode) or (new_kv != r.kv_format) or (new_ctx != r.ctx);
+    const rid = r.id;
+    state.unlock();
+    if (!changed) return;
+
+    if (slots[idx].is_loaded()) {
+        unload_slot_tracked(state, slots, idx);
+    }
+    state.lock();
+    state.cfg.routes[idx].mode = new_mode;
+    state.cfg.routes[idx].kv_format = new_kv;
+    state.cfg.routes[idx].ctx = new_ctx;
+    state.unlock();
+    sys.print("[router] Profile switch '{s}' -> mode={s}, kv={s}, ctx={d}\n", .{
+        rid, new_mode.name(), new_kv.name(), new_ctx,
+    });
 }
 
 // --- Zero-allocation top-level JSON field parsers ---
