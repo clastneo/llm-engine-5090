@@ -1279,7 +1279,7 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
             .kv_format = .q4,
             .swa_kv_format = .bf16,
             .ctx = if (dual) 32768 else 524288,
-            .effort = "medium",
+            .effort = "high",
             .temperature = 0.7,
             .mtp_k = 7,
             .embed_on_host = dual,
