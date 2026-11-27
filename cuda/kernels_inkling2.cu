@@ -3019,8 +3019,8 @@ moe_nvfp4_w13_grouped_kernel(
         return;
     }
 
-    // Multi-token expert deduplicated path (TILE=4 -> low register pressure, 0 spills!)
-    constexpr int TILE = 4;
+    // Multi-token expert deduplicated path (TILE=8 -> 2x fewer HBM weight reloads during prefill!)
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE];
@@ -3149,7 +3149,7 @@ moe_nvfp4_w2_grouped_kernel(
         return;
     }
 
-    constexpr int TILE = 4;
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE];
@@ -3222,7 +3222,7 @@ moe_mxfp8_w13_grouped_kernel(
     const uint4* u_row = reinterpret_cast<const uint4*>(w13_data + (size_t)e * EXP_DATA_STRIDE + (size_t)(2 * j + 1) * H);
     const uint8_t* us_row = w13_scales + (size_t)e * EXP_SCALE_STRIDE + (size_t)(2 * j + 1) * (H >> 5);
 
-    constexpr int TILE = 4;
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE], toks[TILE];
@@ -3305,7 +3305,7 @@ moe_mxfp8_w2_grouped_kernel(
         return;
     }
 
-    constexpr int TILE = 4;
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE];

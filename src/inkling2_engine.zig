@@ -18,7 +18,7 @@ const qe = @import("engine.zig");
 const sys = @import("sys.zig");
 const arena_mod = @import("arena.zig");
 
-pub const prefill_chunk_max: u32 = 256;
+pub const prefill_chunk_max: u32 = 512;
 pub const spec_max_batch: u32 = 8;
 const max_attn_res_blocks: u32 = 4;
 pub const prefix_checkpoints_max: usize = 12;
@@ -293,6 +293,7 @@ pub const Inkling2Engine = struct {
     prefix_cache_hits: u64 = 0,
     prefix_cache_misses: u64 = 0,
     prefix_cached_tokens_total: u64 = 0,
+    gpu_kv_resident_slot: ?usize = null,
     checkpoints: [prefix_checkpoints_max]PrefixCheckpoint = @splat(.{}),
 
     pub fn prefix_cache_used_slots(self: *const Inkling2Engine) usize {
@@ -312,6 +313,7 @@ pub const Inkling2Engine = struct {
     }
 
     pub fn clear_prefix_cache(self: *Inkling2Engine) void {
+        self.gpu_kv_resident_slot = null;
         for (&self.checkpoints) |*cp| cp.deinit();
     }
 
@@ -617,6 +619,7 @@ pub const Inkling2Engine = struct {
 
     pub fn reset(self: *Inkling2Engine) void {
         self.cur_pos = 0;
+        self.gpu_kv_resident_slot = null;
         sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(self.d_pos), 0, 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_memset_async(self.conv_base, 0, @intCast(self.conv_total_bytes), self.stream));
         if (self.d_ds_f_ring) |fr| {
@@ -647,6 +650,7 @@ pub const Inkling2Engine = struct {
         self.prefix_cached_tokens_total += cp.len;
 
         const s = self.stream;
+        const kv_already_on_gpu = (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == idx);
         sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.conv_base, @ptrCast(cp.conv_buf.ptr), cp.conv_buf.len, s));
 
         var si: u32 = 0;
@@ -658,18 +662,21 @@ pub const Inkling2Engine = struct {
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.swa_vs[si].?, @ptrCast(cp.swa_vs[si].ptr), cp.swa_vs[si].len, s));
             }
         }
-        var gi: u32 = 0;
-        while (gi < iw.global_effective_count) : (gi += 1) {
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_k[gi], @ptrCast(cp.global_k[gi].ptr), cp.global_k[gi].len, s));
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_v[gi], @ptrCast(cp.global_v[gi].ptr), cp.global_v[gi].len, s));
-            if (self.global_ks[gi]) |ks| {
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.global_ks[gi].ptr), cp.global_ks[gi].len, s));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_vs[gi].?, @ptrCast(cp.global_vs[gi].ptr), cp.global_vs[gi].len, s));
+        if (!kv_already_on_gpu) {
+            var gi: u32 = 0;
+            while (gi < iw.global_effective_count) : (gi += 1) {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_k[gi], @ptrCast(cp.global_k[gi].ptr), cp.global_k[gi].len, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_v[gi], @ptrCast(cp.global_v[gi].ptr), cp.global_v[gi].len, s));
+                if (self.global_ks[gi]) |ks| {
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(ks, @ptrCast(cp.global_ks[gi].ptr), cp.global_ks[gi].len, s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.global_vs[gi].?, @ptrCast(cp.global_vs[gi].ptr), cp.global_vs[gi].len, s));
+                }
             }
         }
         if (self.has_dspark) {
             var dl: u32 = 0;
             while (dl < iw.mtp_layer_count) : (dl += 1) {
+                if (kv_already_on_gpu and !iw.is_dspark_local_layer(dl)) continue;
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_k[dl].?, @ptrCast(cp.ds_k[dl].ptr), cp.ds_k[dl].len, s));
                 sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.ds_v[dl].?, @ptrCast(cp.ds_v[dl].ptr), cp.ds_v[dl].len, s));
                 if (self.ds_ks[dl]) |ks| {
@@ -680,6 +687,7 @@ pub const Inkling2Engine = struct {
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_ds_f_ring.?), @ptrCast(cp.ds_f_ring.ptr), cp.ds_f_ring.len, s));
         }
 
+        self.gpu_kv_resident_slot = idx;
         self.cur_pos = @intCast(cp.len);
         cuda.ink2_set_pos(self.d_pos, @intCast(cp.len), s);
         return cp.len;
@@ -750,7 +758,13 @@ pub const Inkling2Engine = struct {
         }
         const target_idx = slot orelse return;
         var cp = &self.checkpoints[target_idx];
-        cp.deinit();
+        const is_extend = (cp.valid and cp.len < prompt.len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt[0..cp.len]));
+        const old_len_u32: u32 = if (is_extend) @intCast(cp.len) else 0;
+        const old_bytes: usize = if (is_extend) cp.host_bytes else 0;
+        if (!is_extend) {
+            if (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == target_idx) self.gpu_kv_resident_slot = null;
+            cp.deinit();
+        }
 
         const len_u32: u32 = @intCast(prompt.len);
         const s = self.stream;
@@ -761,6 +775,8 @@ pub const Inkling2Engine = struct {
         const swa_s = kv_scale_bytes(iw.swa_ring_cap, self.swa_kv_format);
         const g_d = kv_data_bytes(len_u32, self.kv_format);
         const g_s = kv_scale_bytes(len_u32, self.kv_format);
+        const old_g_d: usize = if (is_extend) @intCast(kv_data_bytes(old_len_u32, self.kv_format)) else 0;
+        const old_g_s: usize = if (is_extend) @intCast(kv_scale_bytes(old_len_u32, self.kv_format)) else 0;
         var need_bytes: usize = prompt.len * @sizeOf(i32) + @as(usize, @intCast(self.conv_total_bytes));
         need_bytes += iw.swa_effective_count * 2 * @as(usize, @intCast(swa_d + swa_s));
         need_bytes += iw.global_effective_count * 2 * @as(usize, @intCast(g_d + g_s));
@@ -777,7 +793,8 @@ pub const Inkling2Engine = struct {
             need_bytes += 16 * iw.hidden_dim * 4;
         }
         if (need_bytes > prefix_cache_max_bytes) return;
-        while (self.prefix_cache_host_bytes() + need_bytes > prefix_cache_max_bytes) {
+        const delta_bytes: usize = if (need_bytes > old_bytes) (need_bytes - old_bytes) else 0;
+        while (self.prefix_cache_host_bytes() + delta_bytes > prefix_cache_max_bytes) {
             var evict_idx: ?usize = null;
             var evict_seq: u64 = std.math.maxInt(u64);
             for (&self.checkpoints, 0..) |*ecp, ei| {
@@ -798,42 +815,68 @@ pub const Inkling2Engine = struct {
                 }
             }
             if (evict_idx) |ei| {
+                if (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == ei) self.gpu_kv_resident_slot = null;
                 self.checkpoints[ei].deinit();
             } else {
                 return;
             }
         }
 
-        cp.tokens = sys.alloc_zeroed(i32, prompt.len);
-        @memcpy(cp.tokens, prompt);
-        cp.conv_buf = sys.alloc_zeroed(u8, @intCast(self.conv_total_bytes));
+        if (is_extend) {
+            cp.tokens = sys.realloc_uninit(i32, cp.tokens, prompt.len);
+            @memcpy(cp.tokens[old_len_u32..prompt.len], prompt[old_len_u32..prompt.len]);
+        } else {
+            cp.tokens = sys.alloc_uninit(i32, prompt.len);
+            @memcpy(cp.tokens, prompt);
+            cp.conv_buf = sys.alloc_uninit(u8, @intCast(self.conv_total_bytes));
+        }
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.conv_buf.ptr), self.conv_base, cp.conv_buf.len, s));
 
         var si: u32 = 0;
         while (si < iw.swa_effective_count) : (si += 1) {
-            cp.swa_k[si] = sys.alloc_zeroed(u8, @intCast(swa_d));
-            cp.swa_v[si] = sys.alloc_zeroed(u8, @intCast(swa_d));
+            if (!is_extend) {
+                cp.swa_k[si] = sys.alloc_uninit(u8, @intCast(swa_d));
+                cp.swa_v[si] = sys.alloc_uninit(u8, @intCast(swa_d));
+            }
             sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_k[si].ptr), self.swa_k[si], @intCast(swa_d), s));
             sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_v[si].ptr), self.swa_v[si], @intCast(swa_d), s));
             if (swa_s > 0) {
-                cp.swa_ks[si] = sys.alloc_zeroed(u8, @intCast(swa_s));
-                cp.swa_vs[si] = sys.alloc_zeroed(u8, @intCast(swa_s));
+                if (!is_extend) {
+                    cp.swa_ks[si] = sys.alloc_uninit(u8, @intCast(swa_s));
+                    cp.swa_vs[si] = sys.alloc_uninit(u8, @intCast(swa_s));
+                }
                 sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_ks[si].ptr), self.swa_ks[si].?, @intCast(swa_s), s));
                 sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.swa_vs[si].ptr), self.swa_vs[si].?, @intCast(swa_s), s));
             }
         }
 
+        const gd_u: usize = @intCast(g_d);
+        const gs_u: usize = @intCast(g_s);
         var gi: u32 = 0;
         while (gi < iw.global_effective_count) : (gi += 1) {
-            cp.global_k[gi] = sys.alloc_zeroed(u8, @intCast(g_d));
-            cp.global_v[gi] = sys.alloc_zeroed(u8, @intCast(g_d));
-            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_k[gi].ptr), self.global_k[gi], @intCast(g_d), s));
-            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_v[gi].ptr), self.global_v[gi], @intCast(g_d), s));
-            if (g_s > 0) {
-                cp.global_ks[gi] = sys.alloc_zeroed(u8, @intCast(g_s));
-                cp.global_vs[gi] = sys.alloc_zeroed(u8, @intCast(g_s));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_ks[gi].ptr), self.global_ks[gi].?, @intCast(g_s), s));
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_vs[gi].ptr), self.global_vs[gi].?, @intCast(g_s), s));
+            if (is_extend) {
+                cp.global_k[gi] = sys.realloc_uninit(u8, cp.global_k[gi], gd_u);
+                cp.global_v[gi] = sys.realloc_uninit(u8, cp.global_v[gi], gd_u);
+            } else {
+                cp.global_k[gi] = sys.alloc_uninit(u8, gd_u);
+                cp.global_v[gi] = sys.alloc_uninit(u8, gd_u);
+            }
+            const gk_src: [*]const u8 = @ptrCast(self.global_k[gi]);
+            const gv_src: [*]const u8 = @ptrCast(self.global_v[gi]);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_k[gi].ptr + old_g_d), @ptrCast(gk_src + old_g_d), gd_u - old_g_d, s));
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_v[gi].ptr + old_g_d), @ptrCast(gv_src + old_g_d), gd_u - old_g_d, s));
+            if (gs_u > 0) {
+                if (is_extend) {
+                    cp.global_ks[gi] = sys.realloc_uninit(u8, cp.global_ks[gi], gs_u);
+                    cp.global_vs[gi] = sys.realloc_uninit(u8, cp.global_vs[gi], gs_u);
+                } else {
+                    cp.global_ks[gi] = sys.alloc_uninit(u8, gs_u);
+                    cp.global_vs[gi] = sys.alloc_uninit(u8, gs_u);
+                }
+                const gks_src: [*]const u8 = @ptrCast(self.global_ks[gi].?);
+                const gvs_src: [*]const u8 = @ptrCast(self.global_vs[gi].?);
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_ks[gi].ptr + old_g_s), @ptrCast(gks_src + old_g_s), gs_u - old_g_s, s));
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.global_vs[gi].ptr + old_g_s), @ptrCast(gvs_src + old_g_s), gs_u - old_g_s, s));
             }
         }
 
@@ -842,28 +885,47 @@ pub const Inkling2Engine = struct {
             var dl: u32 = 0;
             while (dl < iw.mtp_layer_count) : (dl += 1) {
                 if (iw.is_dspark_local_layer(dl)) {
-                    cp.ds_k[dl] = sys.alloc_zeroed(u8, @intCast(ds_loc_d));
-                    cp.ds_v[dl] = sys.alloc_zeroed(u8, @intCast(ds_loc_d));
+                    if (!is_extend) {
+                        cp.ds_k[dl] = sys.alloc_uninit(u8, @intCast(ds_loc_d));
+                        cp.ds_v[dl] = sys.alloc_uninit(u8, @intCast(ds_loc_d));
+                    }
                     sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(ds_loc_d), s));
                     sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(ds_loc_d), s));
                 } else {
-                    cp.ds_k[dl] = sys.alloc_zeroed(u8, @intCast(g_d));
-                    cp.ds_v[dl] = sys.alloc_zeroed(u8, @intCast(g_d));
-                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr), self.ds_k[dl].?, @intCast(g_d), s));
-                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr), self.ds_v[dl].?, @intCast(g_d), s));
-                    if (g_s > 0) {
-                        cp.ds_ks[dl] = sys.alloc_zeroed(u8, @intCast(g_s));
-                        cp.ds_vs[dl] = sys.alloc_zeroed(u8, @intCast(g_s));
-                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_ks[dl].ptr), self.ds_ks[dl].?, @intCast(g_s), s));
-                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_vs[dl].ptr), self.ds_vs[dl].?, @intCast(g_s), s));
+                    if (is_extend) {
+                        cp.ds_k[dl] = sys.realloc_uninit(u8, cp.ds_k[dl], gd_u);
+                        cp.ds_v[dl] = sys.realloc_uninit(u8, cp.ds_v[dl], gd_u);
+                    } else {
+                        cp.ds_k[dl] = sys.alloc_uninit(u8, gd_u);
+                        cp.ds_v[dl] = sys.alloc_uninit(u8, gd_u);
+                    }
+                    const dsk_src: [*]const u8 = @ptrCast(self.ds_k[dl].?);
+                    const dsv_src: [*]const u8 = @ptrCast(self.ds_v[dl].?);
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_k[dl].ptr + old_g_d), @ptrCast(dsk_src + old_g_d), gd_u - old_g_d, s));
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_v[dl].ptr + old_g_d), @ptrCast(dsv_src + old_g_d), gd_u - old_g_d, s));
+                    if (gs_u > 0) {
+                        if (is_extend) {
+                            cp.ds_ks[dl] = sys.realloc_uninit(u8, cp.ds_ks[dl], gs_u);
+                            cp.ds_vs[dl] = sys.realloc_uninit(u8, cp.ds_vs[dl], gs_u);
+                        } else {
+                            cp.ds_ks[dl] = sys.alloc_uninit(u8, gs_u);
+                            cp.ds_vs[dl] = sys.alloc_uninit(u8, gs_u);
+                        }
+                        const dsks_src: [*]const u8 = @ptrCast(self.ds_ks[dl].?);
+                        const dsvs_src: [*]const u8 = @ptrCast(self.ds_vs[dl].?);
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_ks[dl].ptr + old_g_s), @ptrCast(dsks_src + old_g_s), gs_u - old_g_s, s));
+                        sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_vs[dl].ptr + old_g_s), @ptrCast(dsvs_src + old_g_s), gs_u - old_g_s, s));
                     }
                 }
             }
-            cp.ds_f_ring = sys.alloc_zeroed(u8, 16 * iw.hidden_dim * 4);
+            if (!is_extend) {
+                cp.ds_f_ring = sys.alloc_uninit(u8, 16 * iw.hidden_dim * 4);
+            }
             sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.ds_f_ring.ptr), @ptrCast(self.d_ds_f_ring.?), cp.ds_f_ring.len, s));
         }
         sys.check_cuda(cuda.le5090_cuda_stream_sync(s));
 
+        self.gpu_kv_resident_slot = target_idx;
         self.prefix_seq += 1;
         cp.len = prompt.len;
         cp.host_bytes = need_bytes;
@@ -1371,8 +1433,13 @@ pub const Inkling2Engine = struct {
         }
         self.prefix_cached_tokens_last = off;
 
+        // Save prefix checkpoint at prompt.len - 1 so BOTH exact repeated prompts AND multi-turn follow-ups hit cache!
+        const save_pos: usize = if (vis_spans.len == 0 and self.prefix_cache_enabled and prompt.len >= 65 and off < prompt.len - 1) prompt.len - 1 else 0;
+        var saved = false;
+
         while (off < prompt.len) {
-            const chunk: usize = @min(prompt.len - off, @as(usize, prefill_chunk_max));
+            const limit: usize = if (save_pos > 0 and !saved) save_pos else prompt.len;
+            const chunk: usize = @min(limit - off, @as(usize, prefill_chunk_max));
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(prompt[off..].ptr), chunk * 4, self.stream));
             self.run_all_layers_mm(@intCast(chunk), false, self.has_dspark, off, vis_embeds, vis_spans);
             if (off + chunk == prompt.len) {
@@ -1393,6 +1460,10 @@ pub const Inkling2Engine = struct {
             cuda.qwen38_add_pos(self.d_pos, @intCast(chunk), self.stream);
             off += chunk;
             self.cur_pos += @intCast(chunk);
+            if (save_pos > 0 and !saved and off == save_pos) {
+                self.save_prefix_checkpoint(prompt[0..save_pos]);
+                saved = true;
+            }
         }
 
         // Seed d_anchor on GPU with first sampled token
@@ -1400,9 +1471,6 @@ pub const Inkling2Engine = struct {
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
 
-        if (vis_spans.len == 0) {
-            self.save_prefix_checkpoint(prompt);
-        }
         return self.h_tok_out[0];
     }
 

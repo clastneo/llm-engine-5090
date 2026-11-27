@@ -14,7 +14,8 @@ const qe = @import("engine.zig");
 const rw = @import("raon1_weights.zig");
 const sys = @import("sys.zig");
 
-const prefill_chunk_max: u32 = 128;
+const prefill_chunk_max: u32 = 512;
+const mla_split_batch: u32 = 16;
 pub const spec_max_batch: u32 = 8;
 const prefix_checkpoints_max: usize = 8;
 const prefix_cache_max_bytes: usize = 2 * 1024 * 1024 * 1024; // 2 GiB cap
@@ -140,6 +141,7 @@ pub const Raon1Engine = struct {
 
     prefix_cache_enabled: bool = true,
     checkpoints: [prefix_checkpoints_max]Raon1PrefixCheckpoint = @splat(.{}),
+    gpu_kv_resident_slot: ?usize = null,
     prefix_seq: u64 = 0,
     prefix_cache_hits: u64 = 0,
     prefix_cache_misses: u64 = 0,
@@ -150,6 +152,7 @@ pub const Raon1Engine = struct {
     }
 
     pub fn clear_prefix_cache(self: *Raon1Engine) void {
+        self.gpu_kv_resident_slot = null;
         for (&self.checkpoints) |*cp| cp.deinit();
     }
 
@@ -206,7 +209,7 @@ pub const Raon1Engine = struct {
         tot += align256(chunk * rw.proj_dim * 4) + 2 * align256(chunk * rw.num_heads * 4);
         tot += align256(chunk * rw.proj_dim * 4) + align256(chunk * rw.proj_dim * 2);
         tot += 2 * align256(chunk * rw.num_heads * rw.kv_lora_rank * 4); // q_abs, o_lat
-        tot += align256(chunk * rw.num_heads * rw.mla_split_k * (rw.kv_lora_rank + 4) * 4); // mla_split
+        tot += align256(@as(u64, mla_split_batch) * rw.num_heads * rw.mla_split_k * (rw.kv_lora_rank + 4) * 4); // mla_split
         tot += 2 * align256(chunk * rw.dense_inter * 4) + align256(chunk * rw.dense_inter * 2);
         tot += align256(chunk * rw.hidden_dim * 4); // shared_out
         tot += align256(chunk * rw.num_experts * 4) + 2 * align256(chunk * rw.top_k * 4);
@@ -288,7 +291,7 @@ pub const Raon1Engine = struct {
 
         self.d_q_abs = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.num_heads * rw.kv_lora_rank * 4)));
         self.d_o_lat = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.num_heads * rw.kv_lora_rank * 4)));
-        self.d_mla_split = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.num_heads * rw.mla_split_k * (rw.kv_lora_rank + 4) * 4)));
+        self.d_mla_split = @ptrCast(@alignCast(self.arena.alloc_raw(@as(usize, mla_split_batch) * rw.num_heads * rw.mla_split_k * (rw.kv_lora_rank + 4) * 4)));
 
         self.d_dense_g = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.dense_inter * 4)));
         self.d_dense_u = @ptrCast(@alignCast(self.arena.alloc_raw(chunk * rw.dense_inter * 4)));
@@ -346,6 +349,7 @@ pub const Raon1Engine = struct {
 
     pub fn reset(self: *Raon1Engine) void {
         self.cur_pos = 0;
+        self.gpu_kv_resident_slot = null;
         const s = self.stream;
         sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(self.d_pos), 0, 4, s));
         sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(self.d_seen_mask), 0, rw.vocab_size, s));
@@ -374,16 +378,20 @@ pub const Raon1Engine = struct {
         self.prefix_cache_hits += 1;
 
         const s = self.stream;
+        const kv_already_on_gpu = (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == idx);
         sys.check_cuda(cuda.le5090_cuda_memset_async(@ptrCast(self.d_seen_mask), 0, rw.vocab_size, s));
         sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.rda_conv_base), @ptrCast(cp.rda_conv.ptr), cp.rda_conv.len, s));
         sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.rda_rec_base), @ptrCast(cp.rda_rec.ptr), cp.rda_rec.len, s));
-        var mi: usize = 0;
-        while (mi < rw.num_mla_layers) : (mi += 1) {
-            sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.mla_kv[mi], @ptrCast(cp.mla_kv[mi].ptr), cp.mla_kv[mi].len, s));
-            if (self.mla_ks[mi]) |ks| {
-                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(ks), @ptrCast(cp.mla_ks[mi].ptr), cp.mla_ks[mi].len, s));
+        if (!kv_already_on_gpu) {
+            var mi: usize = 0;
+            while (mi < rw.num_mla_layers) : (mi += 1) {
+                sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(self.mla_kv[mi], @ptrCast(cp.mla_kv[mi].ptr), cp.mla_kv[mi].len, s));
+                if (self.mla_ks[mi]) |ks| {
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(ks), @ptrCast(cp.mla_ks[mi].ptr), cp.mla_ks[mi].len, s));
+                }
             }
         }
+        self.gpu_kv_resident_slot = idx;
         self.cur_pos = @intCast(cp.len);
         cuda.qwen38_set_pos(self.d_pos, @intCast(cp.len), s);
         return cp.len;
@@ -391,10 +399,11 @@ pub const Raon1Engine = struct {
 
     fn save_prefix_checkpoint(self: *Raon1Engine, prompt: []const i32) void {
         if (!self.prefix_cache_enabled or prompt.len < 64) return;
-        for (&self.checkpoints) |*cp| {
+        for (&self.checkpoints, 0..) |*cp, i| {
             if (cp.valid and cp.len == prompt.len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt)) {
                 self.prefix_seq += 1;
                 cp.last_used_seq = self.prefix_seq;
+                self.gpu_kv_resident_slot = i;
                 return;
             }
         }
@@ -405,9 +414,19 @@ pub const Raon1Engine = struct {
         const need_b = prompt.len * 4 + conv_b + rec_b + rw.num_mla_layers * (kv_b + ks_b);
         if (need_b > prefix_cache_max_bytes) return;
 
+        // 1) In-place session upgrade when extending an existing checkpoint (0 page faults + delta-only MLA KV copy!)
         var slot: ?usize = null;
+        var best_ext_len: usize = 0;
         for (&self.checkpoints, 0..) |*cp, i| {
-            if (!cp.valid) { slot = i; break; }
+            if (cp.valid and cp.len < prompt.len and cp.len > best_ext_len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt[0..cp.len])) {
+                best_ext_len = cp.len;
+                slot = i;
+            }
+        }
+        if (slot == null) {
+            for (&self.checkpoints, 0..) |*cp, i| {
+                if (!cp.valid) { slot = i; break; }
+            }
         }
         if (slot == null) {
             var oldest: u64 = std.math.maxInt(u64);
@@ -416,33 +435,61 @@ pub const Raon1Engine = struct {
             }
         }
         const ti = slot orelse return;
-        self.checkpoints[ti].deinit();
-        while (self.prefix_cache_host_bytes() + need_b > prefix_cache_max_bytes) {
+        var cp = &self.checkpoints[ti];
+        const is_extend = (cp.valid and cp.len < prompt.len and std.mem.eql(i32, cp.tokens[0..cp.len], prompt[0..cp.len]));
+        const old_len: usize = if (is_extend) cp.len else 0;
+        const old_bytes: usize = if (is_extend) cp.host_bytes else 0;
+        const old_kv_b: usize = if (is_extend) (if (self.kv_format == .bf16) old_len * rw.mla_lat_stride * 2 else old_len * rw.mla_lat_stride) else 0;
+        const old_ks_b: usize = if (is_extend and self.kv_format == .fp8) old_len * 4 else 0;
+        if (!is_extend) {
+            if (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == ti) self.gpu_kv_resident_slot = null;
+            cp.deinit();
+        }
+        const delta_b: usize = if (need_b > old_bytes) (need_b - old_bytes) else 0;
+        while (self.prefix_cache_host_bytes() + delta_b > prefix_cache_max_bytes) {
             var ei: ?usize = null;
             var oldest: u64 = std.math.maxInt(u64);
-            for (&self.checkpoints, 0..) |*cp, i| {
-                if (cp.valid and i != ti and cp.last_used_seq < oldest) { oldest = cp.last_used_seq; ei = i; }
+            for (&self.checkpoints, 0..) |*ecp, i| {
+                if (ecp.valid and i != ti and ecp.last_used_seq < oldest) { oldest = ecp.last_used_seq; ei = i; }
             }
-            if (ei) |eidx| self.checkpoints[eidx].deinit() else return;
+            if (ei) |eidx| {
+                if (self.gpu_kv_resident_slot != null and self.gpu_kv_resident_slot.? == eidx) self.gpu_kv_resident_slot = null;
+                self.checkpoints[eidx].deinit();
+            } else return;
         }
-        var cp = &self.checkpoints[ti];
         const s = self.stream;
-        cp.tokens = sys.alloc_zeroed(i32, prompt.len);
-        @memcpy(cp.tokens, prompt);
-        cp.rda_conv = sys.alloc_zeroed(u8, conv_b);
-        cp.rda_rec = sys.alloc_zeroed(u8, rec_b);
+        if (is_extend) {
+            cp.tokens = sys.realloc_uninit(i32, cp.tokens, prompt.len);
+            @memcpy(cp.tokens[old_len..prompt.len], prompt[old_len..prompt.len]);
+        } else {
+            cp.tokens = sys.alloc_uninit(i32, prompt.len);
+            @memcpy(cp.tokens, prompt);
+            cp.rda_conv = sys.alloc_uninit(u8, conv_b);
+            cp.rda_rec = sys.alloc_uninit(u8, rec_b);
+        }
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.rda_conv.ptr), @ptrCast(self.rda_conv_base), conv_b, s));
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.rda_rec.ptr), @ptrCast(self.rda_rec_base), rec_b, s));
         var mi: usize = 0;
         while (mi < rw.num_mla_layers) : (mi += 1) {
-            cp.mla_kv[mi] = sys.alloc_zeroed(u8, kv_b);
-            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.mla_kv[mi].ptr), self.mla_kv[mi], kv_b, s));
+            if (is_extend) {
+                cp.mla_kv[mi] = sys.realloc_uninit(u8, cp.mla_kv[mi], kv_b);
+            } else {
+                cp.mla_kv[mi] = sys.alloc_uninit(u8, kv_b);
+            }
+            const mkv_src: [*]const u8 = @ptrCast(self.mla_kv[mi]);
+            sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.mla_kv[mi].ptr + old_kv_b), @ptrCast(mkv_src + old_kv_b), kv_b - old_kv_b, s));
             if (ks_b > 0) {
-                cp.mla_ks[mi] = sys.alloc_zeroed(u8, ks_b);
-                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.mla_ks[mi].ptr), @ptrCast(self.mla_ks[mi].?), ks_b, s));
+                if (is_extend) {
+                    cp.mla_ks[mi] = sys.realloc_uninit(u8, cp.mla_ks[mi], ks_b);
+                } else {
+                    cp.mla_ks[mi] = sys.alloc_uninit(u8, ks_b);
+                }
+                const mks_src: [*]const u8 = @ptrCast(self.mla_ks[mi].?);
+                sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(cp.mla_ks[mi].ptr + old_ks_b), @ptrCast(mks_src + old_ks_b), ks_b - old_ks_b, s));
             }
         }
         sys.check_cuda(cuda.le5090_cuda_stream_sync(s));
+        self.gpu_kv_resident_slot = ti;
         self.prefix_seq += 1;
         cp.len = prompt.len;
         cp.host_bytes = need_b;
@@ -691,8 +738,13 @@ pub const Raon1Engine = struct {
         if (off == 0) self.reset();
         self.prefix_cached_tokens_last = off;
 
+        // Save prefix checkpoint at prompt.len - 1 so BOTH exact repeated prompts AND multi-turn follow-ups hit cache!
+        const save_pos: usize = if (self.prefix_cache_enabled and prompt.len >= 65 and off < prompt.len - 1) prompt.len - 1 else 0;
+        var saved = false;
+
         while (off < prompt.len) {
-            const chunk: usize = @min(prompt.len - off, @as(usize, prefill_chunk_max));
+            const limit: usize = if (save_pos > 0 and !saved) save_pos else prompt.len;
+            const chunk: usize = @min(limit - off, @as(usize, prefill_chunk_max));
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(prompt[off..].ptr), chunk * 4, self.stream));
             self.run_all_layers(@intCast(chunk), false, false);
             if (off + chunk == prompt.len) {
@@ -715,13 +767,16 @@ pub const Raon1Engine = struct {
             cuda.qwen38_add_pos(self.d_pos, @intCast(chunk), self.stream);
             off += chunk;
             self.cur_pos += @intCast(chunk);
+            if (save_pos > 0 and !saved and off == save_pos) {
+                self.save_prefix_checkpoint(prompt[0..save_pos]);
+                saved = true;
+            }
         }
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(@ptrCast(self.h_tok_out), @ptrCast(self.d_out_tokens), 4, self.stream));
         sys.check_cuda(cuda.le5090_cuda_stream_sync(self.stream));
         if (self.presence_penalty != 0.0) {
             cuda.raon1_mark_seen_tokens(self.d_seen_mask, self.d_out_tokens, 1, self.stream);
         }
-        self.save_prefix_checkpoint(prompt);
         return self.h_tok_out[0];
     }
 

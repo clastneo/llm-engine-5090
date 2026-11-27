@@ -1319,13 +1319,14 @@ mla_q_absorb_kernel(
 // Reads each 576-dim latent KV vector ONCE and scores 4 query heads in registers (4x less HBM!)
 __global__ void __launch_bounds__(128)
 mla_attn_splitk_kernel(
-    const float* __restrict__ q_abs,    // [B, 40, 512]
-    const float* __restrict__ q_full,   // [B, 40, 192] (last 64 = q_pe)
+    const float* __restrict__ q_abs,    // [bs, 40, 512]
+    const float* __restrict__ q_full,   // [bs, 40, 192] (last 64 = q_pe)
     const void* __restrict__ kv_cache,  // [cap, 576] BF16 or FP8
     const float* __restrict__ kv_scale, // [cap] FP32 (FP8 only)
     int kv_fmt,
-    float* __restrict__ split_buf,      // [B, 40, MLA_SPLIT_K, 516] (512 + m + l)
-    const int32_t* __restrict__ d_pos) {
+    float* __restrict__ split_buf,      // [bs, 40, MLA_SPLIT_K, 516] (512 + m + l)
+    const int32_t* __restrict__ d_pos,
+    int b_base) {
     int sp = blockIdx.x;
     int hg = blockIdx.y; // 0..9 (4 heads per CTA!)
     int b = blockIdx.z;
@@ -1334,7 +1335,7 @@ mla_attn_splitk_kernel(
     int lane = tid & 31;
     pdl_wait();
 
-    int qpos = *d_pos + b;
+    int qpos = *d_pos + b_base + b;
     int seq_len = qpos + 1;
     int chunk = (seq_len + MLA_SPLIT_K - 1) / MLA_SPLIT_K;
     int t0 = sp * chunk;
@@ -1852,7 +1853,7 @@ moe_mxfp8_w13_grouped_kernel(
     const uint4* u_row = reinterpret_cast<const uint4*>(w13_data + (size_t)e * EXP_D + (size_t)(2 * j + 1) * H);
     const uint8_t* us = w13_scales + (size_t)e * EXP_S + (size_t)(2 * j + 1) * (H >> 5);
 
-    constexpr int TILE = 4;
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE], toks[TILE];
@@ -2018,7 +2019,7 @@ moe_mxfp8_w2_grouped_kernel(
     const uint4* w_row = reinterpret_cast<const uint4*>(w2_data + (size_t)e * EXP_D + (size_t)row * MOE_INTER);
     const uint8_t* s_row = w2_scales + (size_t)e * EXP_S + (size_t)row * N_BLK;
 
-    constexpr int TILE = 4;
+    constexpr int TILE = 8;
     for (int t0 = start; t0 < end; t0 += TILE) {
         int n = min(TILE, end - t0);
         int pairs[TILE]; float acc[TILE];
@@ -2690,13 +2691,22 @@ void raon1_mla_absorbed_attn_gate_f16(
     dim3 g_vp(raon1::NUM_HEADS, raon1::V_HEAD_DIM / 4, B);
     if (B <= 8) {
         llm5090::launch_pdl(raon1::mla_q_absorb_kernel, g_abs, 128, s, q_full, wuk, q_abs_buf);
-        llm5090::launch_pdl(raon1::mla_attn_splitk_kernel, g_spk, 128, s, q_abs_buf, q_full, kv_cache, kv_scale, kv_fmt, split_buf, d_pos);
+        llm5090::launch_pdl(raon1::mla_attn_splitk_kernel, g_spk, 128, s, q_abs_buf, q_full, kv_cache, kv_scale, kv_fmt, split_buf, d_pos, 0);
         llm5090::launch_pdl(raon1::mla_attn_reduce_kernel, g_red, 256, s, split_buf, o_lat_buf);
         llm5090::launch_pdl(raon1::mla_v_proj_gate_f16_kernel, g_vp, 128, s, o_lat_buf, wuv, gate_in, oh);
     } else {
         raon1::mla_q_absorb_kernel<<<g_abs, 128, 0, s>>>(q_full, wuk, q_abs_buf);
-        raon1::mla_attn_splitk_kernel<<<g_spk, 128, 0, s>>>(q_abs_buf, q_full, kv_cache, kv_scale, kv_fmt, split_buf, d_pos);
-        raon1::mla_attn_reduce_kernel<<<g_red, 256, 0, s>>>(split_buf, o_lat_buf);
+        constexpr int MLA_SPLIT_BATCH = 16;
+        for (int b_off = 0; b_off < B; b_off += MLA_SPLIT_BATCH) {
+            int bs = (B - b_off < MLA_SPLIT_BATCH) ? (B - b_off) : MLA_SPLIT_BATCH;
+            const float* qa_sub = q_abs_buf + (size_t)b_off * raon1::NUM_HEADS * raon1::KV_LORA_RANK;
+            const float* qf_sub = q_full + (size_t)b_off * raon1::NUM_HEADS * raon1::Q_HEAD_DIM;
+            float* ol_sub = o_lat_buf + (size_t)b_off * raon1::NUM_HEADS * raon1::KV_LORA_RANK;
+            dim3 g_spk_s(raon1::MLA_SPLIT_K, raon1::NUM_HEADS / 4, bs);
+            dim3 g_red_s(raon1::NUM_HEADS, bs);
+            raon1::mla_attn_splitk_kernel<<<g_spk_s, 128, 0, s>>>(qa_sub, qf_sub, kv_cache, kv_scale, kv_fmt, split_buf, d_pos, b_off);
+            raon1::mla_attn_reduce_kernel<<<g_red_s, 256, 0, s>>>(split_buf, ol_sub);
+        }
         raon1::mla_v_proj_gate_f16_kernel<<<g_vp, 128, 0, s>>>(o_lat_buf, wuv, gate_in, oh);
     }
 }

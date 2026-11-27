@@ -1092,18 +1092,37 @@ pub const Qwen38Engine = struct {
     }
 
     pub fn prefill_and_sample_first(self: *Qwen38Engine, tokens: []const i32, feed_mtp: bool) i32 {
-        return self.prefill_and_sample_first_from(tokens, 0, feed_mtp);
+        return self.prefill_and_sample_first_from(tokens, 0, feed_mtp, 0);
     }
 
-    fn prefill_and_sample_first_from(self: *Qwen38Engine, tokens: []const i32, start_off: usize, feed_mtp: bool) i32 {
+    fn find_prefix_save_boundary(tokens: []const i32, eos_id: i32) usize {
+        if (tokens.len < 65) return 0;
+        const scan_min = if (tokens.len > 20) tokens.len - 20 else 1;
+        var i: usize = tokens.len - 1;
+        while (i > scan_min) {
+            i -= 1;
+            if (tokens[i] == eos_id) {
+                const boundary = i + 1;
+                if (boundary >= 64 and boundary < tokens.len) return boundary;
+                break;
+            }
+        }
+        return tokens.len - 1;
+    }
+
+    fn prefill_and_sample_first_from(self: *Qwen38Engine, tokens: []const i32, start_off: usize, feed_mtp: bool, save_pos: usize) i32 {
         sys.check(tokens.len > start_off);
         sys.check(tokens.len <= self.max_seq);
         self.upload_sample_cfg(false);
 
+        const do_save = (save_pos > start_off and save_pos < tokens.len);
+        var saved = false;
         var off: usize = start_off;
         while (off < tokens.len) {
-            const rem = tokens.len - off;
+            const limit: usize = if (do_save and !saved) save_pos else tokens.len;
+            const rem = limit - off;
             const chunk: usize = @min(rem, prefill_chunk_max);
+            const hit_save = (do_save and !saved and off + chunk == save_pos);
             const is_last = (off + chunk == tokens.len);
             sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(
                 @ptrCast(self.d_tokens),
@@ -1115,8 +1134,8 @@ pub const Qwen38Engine = struct {
             self.cur_pos += @intCast(chunk);
 
             if (feed_mtp) {
-                if (is_last) {
-                    // Save h_main[N-1] for the first speculative draft step!
+                if (is_last or hit_save) {
+                    // Save h_main[end-1] for either the prefix checkpoint or the first speculative draft step!
                     sys.check_cuda(cuda.le5090_cuda_memcpy_d2d_async(
                         @ptrCast(self.d_mtp_prev_h.?),
                         @ptrCast(self.d_last_hidden.? + (chunk - 1) * qw.hidden_dim),
@@ -1124,7 +1143,7 @@ pub const Qwen38Engine = struct {
                         self.stream,
                     ));
                 }
-                const n_feed: usize = if (is_last) (chunk - 1) else chunk;
+                const n_feed: usize = if (is_last or hit_save) (chunk - 1) else chunk;
                 if (n_feed > 0) {
                     // Shifted tokens tokens[off + 1 .. off + 1 + n_feed] paired with d_last_hidden[0 .. n_feed]
                     sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(
@@ -1137,6 +1156,17 @@ pub const Qwen38Engine = struct {
                 }
             }
             off += chunk;
+
+            if (hit_save) {
+                self.save_prefix_checkpoint(tokens[0..save_pos], feed_mtp);
+                if (feed_mtp) {
+                    // Bridge MTP from h_main[save_pos - 1] with tokens[save_pos] so mtp_pos == save_pos
+                    self.h_tok_in[0] = tokens[save_pos];
+                    sys.check_cuda(cuda.le5090_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(self.h_tok_in), 4, self.stream));
+                    self.run_mtp_forward(self.d_mtp_prev_h.?, null, 1, false);
+                }
+                saved = true;
+            }
         }
 
         sys.check_cuda(cuda.le5090_cuda_memcpy_d2h_async(
@@ -1522,14 +1552,17 @@ pub const Qwen38Engine = struct {
         if (cached == 0) {
             self.reset();
         }
-        const first_tok = self.prefill_and_sample_first_from(prompt_tokens, cached, can_spec);
+        const save_pos = find_prefix_save_boundary(prompt_tokens, eos_id);
+        const first_tok = self.prefill_and_sample_first_from(prompt_tokens, cached, can_spec, save_pos);
         const t1 = sys.monotonic_ns();
 
         var res: GenerateResult = .{
             .cached_tokens = cached,
             .prefill_ms = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0,
         };
-        self.run_spec_decode_loop(prompt_tokens, first_tok, can_spec, true, max_new_tokens, eos_id, eos_id2, callback, cb_ctx, out_tokens, &res);
+        // Keep the clean prompt-end checkpoint (saved at last <|im_end|> + 1) intact instead of overwriting
+        // with turn-end tokens, guaranteeing multi-turn prefix cache hits even when assistant turns omit <think>!
+        self.run_spec_decode_loop(prompt_tokens, first_tok, can_spec, false, max_new_tokens, eos_id, eos_id2, callback, cb_ctx, out_tokens, &res);
         return res;
     }
 

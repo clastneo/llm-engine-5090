@@ -86,6 +86,8 @@ pub extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
 pub extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) *anyopaque;
 pub extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 pub extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+pub extern "c" fn malloc(size: usize) ?*anyopaque;
+pub extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
 pub extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
 pub extern "c" fn free(ptr: ?*anyopaque) void;
 pub extern "c" fn socket(domain: c_int, kind: c_int, proto: c_int) c_int;
@@ -142,6 +144,24 @@ pub fn alloc_zeroed(comptime T: type, count: usize) []T {
     const raw = calloc(count, @sizeOf(T)) orelse @panic("host calloc OOM");
     const ptr: [*]T = @ptrCast(@alignCast(raw));
     return ptr[0..count];
+}
+
+pub fn alloc_uninit(comptime T: type, count: usize) []T {
+    if (count == 0) return &.{};
+    const raw = malloc(count * @sizeOf(T)) orelse @panic("host malloc OOM");
+    const ptr: [*]T = @ptrCast(@alignCast(raw));
+    return ptr[0..count];
+}
+
+pub fn realloc_uninit(comptime T: type, old: []T, new_count: usize) []T {
+    if (new_count == 0) {
+        free_slice(T, old);
+        return &.{};
+    }
+    const old_ptr: ?*anyopaque = if (old.len > 0) @ptrCast(old.ptr) else null;
+    const raw = realloc(old_ptr, new_count * @sizeOf(T)) orelse @panic("host realloc OOM");
+    const ptr: [*]T = @ptrCast(@alignCast(raw));
+    return ptr[0..new_count];
 }
 
 pub fn free_slice(comptime T: type, slice: []T) void {

@@ -632,8 +632,17 @@ pub fn handle_chat_body(
             _ = w.put_byte(']');
         }
         _ = w.put_fmt(
-            "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
-            .{ finish, prompt_len, res.tokens_generated, prompt_len + res.tokens_generated, res.cached_tokens },
+            "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tps\":{d:.2}}}}}",
+            .{
+                finish,
+                prompt_len,
+                res.tokens_generated,
+                prompt_len + res.tokens_generated,
+                res.cached_tokens,
+                res.prefill_ms,
+                res.decode_ms,
+                if (res.decode_ms > 0.0) @as(f64, @floatFromInt(res.tokens_generated)) / (res.decode_ms / 1000.0) else 0.0,
+            },
         );
         _ = send_http(cfd, "200 OK", "application/json", w.slice());
     }
