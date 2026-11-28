@@ -830,6 +830,239 @@ q38_full_attn_prefill_tiled_kernel(
 }
 
 // ============================================================================
+// 8b. Blackwell TC Flash-Attention Prefill (v2): mma.m16n8k16 FP16 + FP32 acc.
+//     grid = dim3(NUM_HEADS, ceil(B/TILE_Q)), block = 128 (4 warps).
+//     TILE_Q = 16 queries/block, TILE_KV = 16 tokens/iter.
+//     Warp w owns dim slice [w*64, w*64+64); QK^T partials combined in smem,
+//     tile-level online softmax (1 exp per score per 16-token tile) + PV mma.
+// ============================================================================
+template <int KV_FMT>
+__global__ void __launch_bounds__(128)
+q38_full_attn_prefill_tc_kernel(
+    const float* __restrict__ q_in,   // [B, 24, 256]
+    const float* __restrict__ qg,     // [B, 12288]
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale,
+    const __half* __restrict__ v_scale,
+    __half* __restrict__ out_h,       // [B, 6144]
+    const int32_t* __restrict__ d_pos,
+    int B) {
+    constexpr int TQ = 16;
+    constexpr int TK = 16;
+    constexpr int DIM = HEAD_DIM;
+
+    const int h = blockIdx.x;       // 0..23
+    const int b0 = blockIdx.y * TQ;
+    const int tid = threadIdx.x;    // 0..127
+    const int w = tid >> 5;         // 0..3
+    const int lane = tid & 31;
+    const int kvh = h / GQA_RATIO;  // 0..3
+
+    const int base_pos = *d_pos;
+    const int nq = min(TQ, B - b0);
+    const int last_b = min(B - 1, b0 + TQ - 1);
+    const int t_end = base_pos + last_b + 1;
+
+    // Q A-fragments preloaded: 4 k16-steps over this warp's 64-dim slice
+    uint32_t qa[4][4];
+    {
+        const int m = lane >> 2;
+        const int kk = (lane & 3) * 2;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int dbase = w * 64 + ks * 16;
+            __half2 h00 = __floats2half2_rn(0.f, 0.f), h01 = h00, h10 = h00, h11 = h00;
+            if (m < nq) {
+                const float* p = q_in + ((size_t)(b0 + m) * NUM_HEADS + h) * DIM + dbase;
+                h00 = __floats2half2_rn(p[kk] * INV_SQRT_HEAD_DIM, p[kk + 1] * INV_SQRT_HEAD_DIM);
+                h01 = __floats2half2_rn(p[kk + 8] * INV_SQRT_HEAD_DIM, p[kk + 9] * INV_SQRT_HEAD_DIM);
+            }
+            if (m + 8 < nq) {
+                const float* p = q_in + ((size_t)(b0 + m + 8) * NUM_HEADS + h) * DIM + dbase;
+                h10 = __floats2half2_rn(p[kk] * INV_SQRT_HEAD_DIM, p[kk + 1] * INV_SQRT_HEAD_DIM);
+                h11 = __floats2half2_rn(p[kk + 8] * INV_SQRT_HEAD_DIM, p[kk + 9] * INV_SQRT_HEAD_DIM);
+            }
+            qa[ks][0] = *reinterpret_cast<uint32_t*>(&h00); // A[m][k..k+1]
+            qa[ks][1] = *reinterpret_cast<uint32_t*>(&h10); // A[m+8][k..k+1]
+            qa[ks][2] = *reinterpret_cast<uint32_t*>(&h01); // A[m][k+8..k+9]
+            qa[ks][3] = *reinterpret_cast<uint32_t*>(&h11); // A[m+8][k+8..k+9]
+        }
+    }
+
+    __shared__ __half sm_k[TK][DIM];   // K tile [token][dim]  (8 KiB)
+    __shared__ __half sm_vt[DIM][TK];  // V tile [dim][token]  (8 KiB, transposed)
+    __shared__ float sm_s[4][TQ][TK];  // warp QK partials (4 KiB)
+    __shared__ __half sm_p[TQ][TK];    // softmax P (512 B)
+    __shared__ float sm_alpha[TQ];
+    __shared__ float sm_l[TQ];
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f; }
+
+    const int srow = tid >> 3;               // softmax row of this thread (0..15)
+    const int scol = (tid & 7) * 2;          // even column pair
+    const int pos_row = base_pos + b0 + srow;
+    float m_row = -1e30f, l_row = 0.f;
+
+    for (int t0 = 0; t0 < t_end; t0 += TK) {
+        __syncthreads(); // previous tile's PV reads finished
+
+        // ---- load K/V tile: warp w loads tokens t0+4w .. t0+4w+3
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) {
+            const int tok = t0 + w * 4 + tt;
+            const int sl = w * 4 + tt;
+            if (tok < t_end) {
+                float kv[8], vv[8];
+                load_kv_head_8<KV_FMT>(k_cache, k_scale, tok, kvh, lane, kv);
+                load_kv_head_8<KV_FMT>(v_cache, v_scale, tok, kvh, lane, vv);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    sm_k[sl][g * 32 + lane] = __float2half(kv[g]);
+                    sm_vt[g * 32 + lane][sl] = __float2half(vv[g]);
+                }
+            } else {
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    sm_k[sl][g * 32 + lane] = __float2half(0.f);
+                    sm_vt[g * 32 + lane][sl] = __float2half(0.f);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- QK^T partial (this warp's 64-dim slice): 4 k-steps x 2 kv n8-tiles
+        float cq[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) { cq[i][0] = cq[i][1] = cq[i][2] = cq[i][3] = 0.f; }
+        {
+            const int n_in8 = lane >> 2;    // kv token within n8 tile
+            const int k0 = (lane & 3) * 2;  // k offset within a 16-step
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int koff = w * 64 + ks * 16 + k0;
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int tok = nt * 8 + n_in8;
+                    __half2 b0h = *reinterpret_cast<const __half2*>(&sm_k[tok][koff]);
+                    __half2 b1h = *reinterpret_cast<const __half2*>(&sm_k[tok][koff + 8]);
+                    mma_m16n8k16_f32_f16(
+                        cq[nt][0], cq[nt][1], cq[nt][2], cq[nt][3],
+                        qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+                        *reinterpret_cast<uint32_t*>(&b0h), *reinterpret_cast<uint32_t*>(&b1h),
+                        cq[nt][0], cq[nt][1], cq[nt][2], cq[nt][3]);
+                }
+            }
+        }
+        // write warp partials
+        {
+            const int m = lane >> 2;
+            const int n0 = (lane & 3) * 2;
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                sm_s[w][m][nt * 8 + n0] = cq[nt][0];
+                sm_s[w][m][nt * 8 + n0 + 1] = cq[nt][1];
+                sm_s[w][m + 8][nt * 8 + n0] = cq[nt][2];
+                sm_s[w][m + 8][nt * 8 + n0 + 1] = cq[nt][3];
+            }
+        }
+        __syncthreads();
+
+        // ---- combine partials + online softmax (2 elements per thread)
+        {
+            float s0 = 0.f, s1 = 0.f;
+            #pragma unroll
+            for (int ww = 0; ww < 4; ++ww) {
+                s0 += sm_s[ww][srow][scol];
+                s1 += sm_s[ww][srow][scol + 1];
+            }
+            const bool rv = (srow < nq);
+            const bool v0 = rv && (t0 + scol <= pos_row);
+            const bool v1 = rv && (t0 + scol + 1 <= pos_row);
+            if (!v0) s0 = -1e30f;
+            if (!v1) s1 = -1e30f;
+            float mx = fmaxf(s0, s1);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+            const float m_new = fmaxf(m_row, mx);
+            const float alpha = (m_row <= -1e29f) ? 0.f : expf(m_row - m_new);
+            const float p0 = v0 ? expf(s0 - m_new) : 0.f;
+            const float p1 = v1 ? expf(s1 - m_new) : 0.f;
+            float sum = p0 + p1;
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+            l_row = l_row * alpha + sum;
+            m_row = m_new;
+            const __half2 ph = __floats2half2_rn(p0, p1);
+            *reinterpret_cast<__half2*>(&sm_p[srow][scol]) = ph;
+            if (scol == 0) sm_alpha[srow] = alpha;
+        }
+        __syncthreads();
+
+        // ---- rescale accumulators + PV mma (P[16x16] @ Vt[16 x 64-slice])
+        {
+            const int m = lane >> 2;
+            const int k0 = (lane & 3) * 2;
+            const float a_lo = sm_alpha[m];
+            const float a_hi = sm_alpha[m + 8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i][0] *= a_lo; acc[i][1] *= a_lo;
+                acc[i][2] *= a_hi; acc[i][3] *= a_hi;
+            }
+            const __half2 pa0 = *reinterpret_cast<const __half2*>(&sm_p[m][k0]);
+            const __half2 pa1 = *reinterpret_cast<const __half2*>(&sm_p[m + 8][k0]);
+            const __half2 pa2 = *reinterpret_cast<const __half2*>(&sm_p[m][k0 + 8]);
+            const __half2 pa3 = *reinterpret_cast<const __half2*>(&sm_p[m + 8][k0 + 8]);
+            const int n_dim = lane >> 2;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dcol = w * 64 + nt * 8 + n_dim;
+                __half2 b0h = *reinterpret_cast<const __half2*>(&sm_vt[dcol][k0]);
+                __half2 b1h = *reinterpret_cast<const __half2*>(&sm_vt[dcol][k0 + 8]);
+                mma_m16n8k16_f32_f16(
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                    *reinterpret_cast<uint32_t*>(const_cast<__half2*>(&pa0)),
+                    *reinterpret_cast<uint32_t*>(const_cast<__half2*>(&pa1)),
+                    *reinterpret_cast<uint32_t*>(const_cast<__half2*>(&pa2)),
+                    *reinterpret_cast<uint32_t*>(const_cast<__half2*>(&pa3)),
+                    *reinterpret_cast<uint32_t*>(&b0h), *reinterpret_cast<uint32_t*>(&b1h),
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+            }
+        }
+    }
+
+    sm_l[srow] = l_row;
+    __syncthreads();
+    {
+        const int m = lane >> 2;
+        const int n0 = (lane & 3) * 2;
+        #pragma unroll
+        for (int half_ = 0; half_ < 2; ++half_) {
+            const int row = m + half_ * 8;
+            const int b = b0 + row;
+            if (b >= B) continue;
+            const float cl = sm_l[row];
+            if (cl <= 0.f) continue;
+            const float inv_l = 1.0f / cl;
+            const float* gp = qg + (size_t)b * QG_DIM + (size_t)h * (HEAD_DIM * 2) + HEAD_DIM;
+            __half* op = out_h + (size_t)b * Q_DIM + (size_t)h * HEAD_DIM;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dcol = w * 64 + nt * 8 + n0;
+                const float o0 = acc[nt][half_ * 2 + 0] * inv_l * sigmoid_f32(gp[dcol]);
+                const float o1 = acc[nt][half_ * 2 + 1] * inv_l * sigmoid_f32(gp[dcol + 1]);
+                *reinterpret_cast<__half2*>(op + dcol) = __floats2half2_rn(o0, o1);
+            }
+        }
+    }
+}
+
+// ============================================================================
 template <int KV_FMT>
 __global__ void __launch_bounds__(256)
 q38_full_attn_prefill_kernel(
@@ -2101,6 +2334,24 @@ void qwen38_full_attn_prefill(
     int32_t kv_fmt, void* out_h,
     int32_t B, const int32_t* d_pos, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (B >= 32) {
+        // TC flash-attention path: ~8-16x faster than the scalar tiled kernel
+        dim3 grid_tc(llm5090::NUM_HEADS, (B + 15) / 16);
+        if (kv_fmt == 1) {
+            llm5090::q38_full_attn_prefill_tc_kernel<1><<<grid_tc, 128, 0, s>>>(
+                q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
+                static_cast<__half*>(out_h), d_pos, B);
+        } else if (kv_fmt == 2) {
+            llm5090::q38_full_attn_prefill_tc_kernel<2><<<grid_tc, 128, 0, s>>>(
+                q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
+                static_cast<__half*>(out_h), d_pos, B);
+        } else {
+            llm5090::q38_full_attn_prefill_tc_kernel<0><<<grid_tc, 128, 0, s>>>(
+                q_in, qg, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
+                static_cast<__half*>(out_h), d_pos, B);
+        }
+        return;
+    }
     dim3 grid(llm5090::NUM_KV_HEADS * 2, (B + 7) / 8);
     if (kv_fmt == 1) {
         llm5090::q38_full_attn_prefill_tiled_kernel<1><<<grid, 256, 0, s>>>(

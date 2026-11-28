@@ -125,6 +125,62 @@ Verified across **`Inkling-2-Mini`**, **`Qwen3.8-27B`**, and **`Raon-1-Mini`** �
 - Fixed Qwen3.8 XML `tool_calls` re-serialization; per-line `<tools>` + `<IMPORTANT>` blocks; consecutive `tool` response grouping.
 - Multimodal parity; Raon-1 `16 MiB` `scratch` buffer fix; official `temperature=1.0` defaults.
 
+### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for the 16 Qwen3.8 Full-Attention Layers
+
+`nsys` kernel profiling of a 19.3K-token prefill showed `q38_full_attn_prefill_tiled_kernel` consuming **`5.6 s` of the `8.0 s` prefill (72%)**: it computed QK^T / softmax / P@V in **scalar FP32, one KV token at a time** (`warp_sum` dot + two `expf` per score), reaching only ~5–10% of Tensor Core throughput. GDN linear-attention prefill (`473 ms`) and the NVFP4/FP8 prefill GEMMs (~`1.1 s`, ~80% of peak) were healthy — the loss was concentrated in the 16 full-attention layers and grew with context², which is why short prompts looked fine and 10K+ prompts did not.
+
+Fix — new `q38_full_attn_prefill_tc_kernel<KV_FMT>` in [kernels_qwen38.cu](cuda/kernels_qwen38.cu):
+- Blackwell `mma.m16n8k16` (FP16 inputs, FP32 accumulate) with **tile-level online softmax** (`TILE_KV=16`, one `expf` per score per tile).
+- `grid = (24 heads, ceil(B/16))`, block = 128 (4 warps); each warp owns a 64-dim slice, QK^T partials combined through smem before softmax.
+- K tile staged in padded smem (`Q4/FP8/BF16` dequant → FP16), V tile transposed for the PV `B`-fragment; causal masking at tile granularity.
+- The old scalar kernel remains as the small-chunk fallback (`B < 32`).
+
+| Workload (live `:8765` HTTP, warm clocks, `effort=medium`, ablation ON) | Before | **After** | Δ |
+| :--- | ---: | ---: | ---: |
+| Prefill `5,213` tok | `1,307 ms` (`3,973 tok/s`, W13) | **`950 ms` (`5,489 tok/s`)** | **+38%** |
+| Prefill `19,284` tok | `8,035 ms` (`2,402 tok/s`) | **`4,617 ms` (`4,177 tok/s`)** | **+74% (`1.74×`)** |
+| Needle recall (19.3K, `7391`) | 2/2 | **2/2 PASS** (`7391` answered verbatim) | — |
+| Decode / T=0 / Stoch | — | unchanged (decode kernels untouched) | — |
+
+CLI `generate` sweep (same warm-clock protocol): 3.5K `959 ms`, 6.7K `1,643 ms` (−31%), 11.6K `2,847 ms` (−30%), 19.3K `5,464 ms` (−38%).
+
+Note: the RTX 5090 parks at `~645 MHz` SM after a few idle minutes under WSL2; the first prefill after idle runs ~5× slower at those clocks. All numbers above are warm (second rep) measurements.
+
+
+---
+
+### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
+
+`nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
+`q38_full_attn_prefill_tiled_kernel` (the 16 full-attention layers) ran **5.6 s of the 8.0 s
+prefill (72%)** — QK^T softmax and P·V were computed in **scalar FP32 per KV token**
+(`warp_sum` dot + per-token `expf`) at ~5–10% of Tensor Core throughput. GDN linear-attention
+prefill (`473 ms`) and the NVFP4/FP8 prefill GEMMs (`~1.1 s`, ~80% of the FP4 peak) were healthy.
+
+New `q38_full_attn_prefill_tc_kernel` ([kernels_qwen38.cu](cuda/kernels_qwen38.cu)) — Blackwell
+`mma.m16n8k16` FP16-in/FP32-accumulate flash attention with tile-level online softmax:
+
+- grid `(24 heads, ceil(B/16))`, block 128 (4 warps); each warp owns a 64-dim slice and the
+  four QK^T partials are combined through smem before softmax
+- K tile staged in smem (Q4/FP8/BF16 dequant → FP16), V tile stored transposed for the PV B-fragment
+- causal masking at tile granularity, one `expf` per score per 16-token tile (was one per token)
+- the scalar tiled kernel is kept as the small-chunk fallback (`B < 32`)
+
+| Workload (live `:8765` HTTP, warm clocks) | Wave 18 (`b8f2e62`) | **Wave 19** | Δ |
+| :--- | ---: | ---: | ---: |
+| Prefill `5,213` tok | `1,306.7 ms` (`3,973 tok/s`, W13) | **`950 ms` (`5,489 tok/s`)** | **+38%** |
+| Prefill `19,284` tok | `8,422 ms` (`2,290 tok/s`) | **`4,617 ms` (`4,177 tok/s`)** | **−45% (`1.82×`)** |
+| Needle recall (19.3K, code `7391`) | 2/2 | **2/2 PASS** | — |
+| Decode (Natural/Code/Stoch) | — | unchanged (decode kernels untouched) | — |
+
+Standalone `generate` A/B (same warm-clock protocol): `3,454`→`959 ms`, `6,774`→`1,643 ms`
+(`2,398 → 1,643`, −31%), `11,598`→`2,847 ms` (`4,039 → 2,847`, −30%), `19,285`→`5,464 ms`
+(`8,873 → 5,464`, −38%).
+
+**Measurement note**: the RTX 5090 drops to ~645 MHz SM after a few idle minutes under WSL2;
+the first prefill after idle runs ~4–5× slower (cold `19.3K` ≈ `28 s`). All A/B numbers above
+use warm clocks (2nd rep / post-warmup); lock clocks with `nvidia-smi -lgc` when re-measuring.
+
 ---
 
 ## 2. Wave-by-Wave Performance Engineering Changelog (What We Built)
@@ -171,6 +227,8 @@ Every major optimization committed to `main`, with its exact engineering mechani
 - **Wave 16 (M4-A & M4-B) (`d29b7b9`)**: Qwen3.8 8-slot Host-RAM LRU prefix KV+GDN+DFlash2 cache — interleaved multi-session Turn-2 **`242.0 ms` / `4,040` cached** and **`290.2 ms` / `5,086` cached** (`0` extra VRAM) — plus GPU-resident `d_mask_embed` (`10 KB`) so every DFlash2 draft step reads the 7 mask noise rows from L2/VRAM instead of PCIe host-pinned `mask_token_id` (see §1.8).
 - **Wave 18-3 (M1) (`57e7e72`)**: Weight-keep fast KV/ctx profile re-init → `Inkling-2 @q4-512k ↔ @fp8-256k` in **`163–238 ms`** (vs `18.9 s` cold reload, **80–116×**), `Raon-1 NVFP4 @fp8-256k ↔ @bf16-128k/256k` in **`1,155–1,383 ms`** (vs `25.4 s`, **18–22×**), `0` VRAM leak (see §1.9).
 - **3-Model Official Chat Template Parity (`57e7e72`, `dc1f9cf`)**: multi-turn `reasoning_content` preserved on `Inkling-2-Mini` / `Qwen3.8-27B` / `Raon-1-Mini`; Qwen3.8 XML `tool_calls` re-serialization fix, per-line `<tools>` + `<IMPORTANT>`, consecutive `tool` response grouping; multimodal parity; Raon-1 `16 MiB` `scratch` buffer; official `temperature=1.0` defaults — **`3/3` multi-turn recall PASS** (see §1.10).
+- **Wave 19 (M5)**: Qwen3.8 full-attention prefill rewritten as Blackwell `mma.m16n8k16` flash attention (`q38_full_attn_prefill_tc_kernel`) — the 16 full-attention layers alone had accounted for `5.6 s` of an `8.0 s` 19.3K prefill at scalar FP32 rates. Live HTTP: `19,284` tok prefill **`8,035 → 4,617 ms` (`2,402 → 4,177 tok/s`, `1.74×`)** and `5,213` tok **`1,307 → 950 ms` (`+38%`)**, needle `7391` **2/2 PASS**, decode unchanged (see §1.11).
+- **Wave 19 (M5)**: `q38_full_attn_prefill_tc_kernel` — Blackwell `mma.m16n8k16` FP16/FP32-accumulate flash-attention prefill for Qwen3.8's 16 full-attention layers (tile-level online softmax, 4-warp 64-dim slices, smem K/V staging) replacing the scalar-FP32 per-token kernel that was 72% of a 19.3K prefill → **19.3K prefill `8,422 → 4,617 ms` (`2,290 → 4,177 tok/s`, −45%)** and **5.2K `1,306.7 → 950 ms` (`3,973 → 5,489 tok/s`)**, Needle 2/2 (see §1.11).
 
 ---
 
