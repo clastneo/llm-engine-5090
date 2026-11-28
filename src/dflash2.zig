@@ -365,7 +365,10 @@ pub const DFlash2Runtime = struct {
         const H: i32 = @intCast(self.spec.hidden_size);
         const NKV: i32 = @intCast(self.spec.num_kv_heads);
 
-        if (n_ctx > 16 and d_w_f16_scratch != null) {
+        // n_ctx 17..32 goes through the Blackwell GEMV dispatch below: le5090_launch_prefill_gemm_h
+        // only reaches its native cublasLt block-scaled path from B >= 32, so the 17..31 range used
+        // to dequantise every weight (11 calls, ~320 us per context commit) for nothing.
+        if (n_ctx > 32 and d_w_f16_scratch != null) {
             const ws = d_w_f16_scratch.?;
             cuda.le5090_launch_prefill_gemm_h(&self.fc, self.d_feat_h.?, self.d_ctx_f32.?, ws, n_ctx, stream);
             cuda.dflash2_rmsnorm(self.d_ctx_f32.?, self.hidden_norm.?, null, self.d_ctx_h.?, H, n_ctx, self.spec.rms_eps, stream);

@@ -509,6 +509,36 @@ from the table: `5120×17408` `61.5 → ~40 µs` and gate/up `89.5 → ~75 µs`,
 
 ---
 
+### 1.21 Fixed — DFlash2 Draft Context Commit Dequantised Every Weight for 17..31 Tokens
+
+The §1.18 warning fired once, with `FP8, rows=5120 cols=25600 B=28`. That is the DFlash2 draft
+`fc` layer (`[5120, 25600]`), and the cause was a branch that never reached the fast path:
+`commit_context_ex` used `n_ctx > 16` for its one-shot prefill GEMM, but
+`le5090_launch_prefill_gemm_h` only reaches the native cublasLt block-scaled path from `B >= 32`.
+So every commit with 17–31 tokens dequantised all eleven draft matrices (the 131 MB `fc` plus
+`k_proj`/`v_proj` of the five layers) to an f16 scratch, then ran the GEMMs.
+
+The engine already had the right branch — the GEMV dispatch used for `n_ctx <= 32` — it was just
+unreachable. The condition is now `n_ctx > 32`:
+
+| | before | after |
+| :--- | ---: | ---: |
+| `dequant_fp8_to_f16` calls per short-prompt request | `11` (`320 µs` GPU) | **`0`** |
+| wide FP8 GEMV calls (same run) | `208` | `219` (the same 11 linears) |
+| cold first request, 27-token prompt | `395 ms` prefill | **`26.9 ms`** |
+| output | — | **identical token IDs and text** |
+
+Most of that 395 ms was not GPU work: the kernel-time delta is only `~0.4 ms`. A timeline gap
+analysis shows a **304 ms gap between the last `dequant_fp8_to_f16_kernel` and the first `nvjet`
+GEMM** — the lazy `cublasCreate` that only this fallback path triggered. Removing the fallback
+therefore also removes a ~0.3 s first-request penalty on a freshly started router.
+
+`n_ctx >= 33` is unchanged and still takes the native cublasLt path. Live check after the fix:
+warning count `0`, short-prompt prefill `21–27 ms`, edit bench `1,165.0 / 1,208.7 tok/s`,
+`exact 5/5`.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
