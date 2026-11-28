@@ -426,6 +426,45 @@ Verification:
 
 ---
 
+### 1.19 Code-Work Health Pass (post-`66fcdfc`)
+
+Ran at the current HEAD to answer "is this safe for day-to-day coding work?". Scripts:
+`/opt/bench5090/code_health.py`, `code_verdict.py`, `code_diag.py`.
+
+| Check | Result |
+| :--- | :--- |
+| Generated Python: `ast.parse` + `py_compile` | **9/9** (merge intervals, LRU cache, CSV script, asyncio refactor, bug fix, pytest suite, config loader, traceback fix, token-bucket module) |
+| Generated Python: executes clean | 2/4 — one genuine model bug (a `_Node` nested-class scoping error in its own usage example), one environment gap (`pytest` not installed here) |
+| Long single shot (3–4 k tokens) | completes with `finish_reason=stop`, **no degeneration** (max identical-line run `1`, max repeated 20-gram `1`), 349-line module in `260 tok/s` |
+| Determinism `T=0`, same prompt twice | **3/3 byte-identical** |
+| Structured output | **4/4** valid JSON with the requested shape |
+| Multi-turn edit (prefix cache) | symbols preserved including `__all__`, prefill `57 ms → 140 ms` on turn 2 |
+| Long-context code reading | 17,406-token prompt, prefill `4.3 s`, answer grounded in the real kernel names/layout |
+| `tools/self_eval_suite.py` | **8/8 PASS** (alone; it fails when run concurrently with load) |
+| Stability | VRAM `28.7–29.1 GiB`, host `4.0–4.6 GiB`, `errors=0`, `dropped=0`, cache slots `1/8` |
+
+Realistic coding throughput: free-form code generation runs at **240–470 tok/s** (median ~`300`),
+while the `1.1 k tok/s` figures in §1.14/§1.16 are the 32-wide speculative copy pass that code
+*editing* hits. Same binary, three sessions today: `edit_code 1,119.9–1,152.7`,
+`edit_jsonl 1,159.9–1,205.0` (`±3 %` session drift, clocks `2,955–2,985 MHz`).
+
+**New finding (the fallback warning paid for itself):** one warning in the router log —
+
+```
+[linear] prefill GEMM fallback to dequant+f16 cublas (FP8, rows=5120 cols=25600 B=28, scratch=ok)
+```
+
+That is the **DFlash2 draft `fc` layer** (`[5120, 25600]` in `qwen38-27b-dflash2`, converted to FP8 at
+load) committed with a short context: `dflash2.zig:370` calls `le5090_launch_prefill_gemm_h` for
+`n_ctx > 16`, but the native cublasLt path is gated at `B >= 32`, so `17..31` tokens dequantise
+131 MB of weights to a 262 MB f16 scratch (~`0.5 ms`, ~5× the traffic). Frequency is **per context
+commit, not per pass** — two `--no-graph` profiles covering 29 passes each show **zero** dequant
+kernels, because normal prompts commit long contexts. Options: lower the gate to `B >= 17`
+(needs an A/B: cublasLt with N=28 may pick a poor kernel) or route those calls to the wide FP8 GEMV
+kernel that already exists for `B = 9..32`.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
