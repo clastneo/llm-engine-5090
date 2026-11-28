@@ -350,6 +350,47 @@ alone.
 
 ---
 
+### 1.17 Rejected — Per-Shape Row Tiling for the Wide GEMV Kernels
+
+Hypothesis from §1.14/§1.15: narrow layers produce few blocks (`rows/32`), so the device is
+under-filled, and 16 rows/block (twice the blocks) should win there. Implemented as
+`linear_nvfp4_tc_wide_kernel<TILES_B, ROWG>` / `linear_fp8_tc_wide_kernel<TILES_B, ROWG>` with
+`ROWG ∈ {1,2}` and a per-shape dispatch, `LE5090_WIDE_ROWS=16|32` to force either tiling.
+
+Both tilings are **bit-identical** (byte comparison over 8 shapes × 2 quantisations,
+`bitdiff 0/…`, FP8 NaN patterns included), so this was a pure performance question. Engine A/B
+(CUPTI, per shape, same binary, `--no-graph`):
+
+| family | N | 16-row | 32-row | 16/32 |
+| :--- | ---: | ---: | ---: | ---: |
+| fp8 | 1,024 | `24.8 µs` | `24.9 µs` | `1.00` |
+| fp8 | 5,120 | `39.0 µs` | `37.7 µs` | `1.03` |
+| fp8 | 6,144 | `32.6 µs` | `30.8 µs` | `1.06` |
+| fp8 | 10,240 | `42.1 µs` | `39.3 µs` | `1.07` |
+| fp8 | 12,288 | `49.9 µs` | `49.9 µs` | `1.00` |
+| nvfp4 | 5,120 | `61.2 µs` | `65.1 µs` | `0.94` |
+| **total wide-GEMM** | | **`332.5 ms`** | **`331.1 ms`** | **`1.00`** |
+
+End-to-end (CLI, graphs on, 2 runs each): 16 rows `1,183 / 1,220 tok/s`, 32 rows `1,218 / 1,174`,
+auto `1,197 / 1,170` — all inside run-to-run noise.
+
+**Verdict: rejected and reverted.** Two things were wrong with the hypothesis:
+
+1. Block count is not the limiter. `N = 1,024` (32 blocks) is completely unchanged by doubling the
+   block count, and the eight fp8 shapes get 3–7 % *slower* with 16 rows (twice the activation
+   re-reads for no occupancy gain).
+2. The absolute bandwidth figures that motivated it came from an isolated probe whose timings
+   disagreed with the engine by ~1.5× on the same shape. In-engine CUPTI A/B is the only
+   trustworthy comparator for these kernels.
+
+What the data does say: the narrow shapes run at `~210 GB/s` while `N = 10,240` reaches
+`~1,330 GB/s`, and the gap does not move with tiling — so it is a per-launch/per-block fixed cost.
+Splitting it from the streaming part needs a K-controlled measurement (the engine's shapes differ
+in K, so two points are not enough to fit `t = c + bytes/BW`). If it is confirmed, the lever is
+**fusing launches** (e.g. the four GDN in-proj calls per layer), not retiling.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
