@@ -195,6 +195,59 @@ everyday decoding numerics are untouched.
 
 ---
 
+### 1.14 Wave 21 — Wide GEMV: Kill the Per-Row-Group Activation Reload (B = 9..32)
+
+The `B = 9..32` GEMV path (`linear_nvfp4_tc_wide_kernel`, `linear_fp8_tc_wide_kernel`,
+`fused_nvfp4_gate_up_swiglu_tc_wide_kernel`) was previously assumed to be bound by the NVFP4
+dequant (weight bytes per instruction). Isolated microbenchmarks against a >L2 working set
+(`/opt/bench5090/gemm_probe*.cu`, 1.07 GiB of weights, `B = 32`) show that is **not** the bound:
+
+| Variant (same access pattern, `N=436,864 K=5,120`) | Time | Bandwidth |
+| :--- | ---: | ---: |
+| streaming only (loads, no math) | `0.74 ms` | `1,711 GB/s` |
+| streaming + full dequant (`cvt` + block scale) | `0.88 ms` | `1,435 GB/s` |
+| **shipped wide kernel** | **`2.60 ms`** | **`455 GB/s`** |
+| shipped wide kernel with the `x` fragment synthesized in registers (no `x` traffic) | `0.86 ms` | `1,469 GB/s` |
+
+Dequant is nearly free; the cost is the **m16n8k16 activation fragment**. Each warp load of
+`x[8 batch][8 k]` touches 8 separate 32 B sectors and is issued once per 16 output rows, so the
+kernel re-reads the whole activation matrix once per 16 rows — ~4× the weight bytes of L2 traffic
+(and it is a *sector-throughput* limit, which is why register prefetch, `cp.async` and split-K all
+measured ±0 % earlier).
+
+Fix: **32 output rows per block, two row groups per warp**. The per-warp k partition
+(`base_c = warp * 4`, stride 16) is untouched, so each dot product accumulates in exactly the same
+order and results are **bit-identical** to the shipped kernels (verified by byte-comparing 16 MB of
+dumped outputs across 11 shape/batch combinations against `HEAD`).
+
+| | Before | After | |
+| :--- | ---: | ---: | ---: |
+| wide GEMV, 1.07 GiB of weights, `B=32` | `2.60 ms` (`455 GB/s`) | **`0.97 ms` (`1,240 GB/s`)** | **`2.69×`** |
+
+End-to-end (5 runs each, live `:8765`, greedy, thinking off, same protocol as §1.13):
+
+| Task | Before | **After (mean / min–max)** | Answer |
+| :--- | ---: | ---: | :--- |
+| `edit_code` | `981.6 tok/s` | **`1,048.0 tok/s` (`1,040.1–1,056.8`)** | **exact 5/5** |
+| `edit_jsonl` | `1,006.4 tok/s` | **`1,086.2 tok/s` (`1,064.0–1,104.1`)** | **exact 5/5** |
+| Needle `7391` (19.3K, `--effort medium`) | PASS | PASS (3 hits) | — |
+| 19.3K prefill (untouched kernels) | `4,617 ms` | `5,311 ms` (cold-clock run) | — |
+
+Per-pass composition after the change (`nsys`, graphs off, `edit_code`, `B = 32`): gate/up wide
+`4.8 ms` (~`1,190 GB/s`), NVFP4 wide `3.5 ms` (~`1,160 GB/s`), FP8 wide `5.6 ms` — now the largest
+GEMM item, because its small-`N` calls (`N = 1,024` → 32 blocks) run at `265 GB/s` and its
+`N = 5,120` calls only fill one block per SM (`800 GB/s`); the LM head wide kernel
+(`q38_lm_head_nvfp4_wide_kernel`, `1.1 ms/pass`) still re-reads `x` once per 16 rows and is the
+same fix waiting to be applied.
+
+**Rejected on numerics** (measured, not implemented): the native FP4 block-scaled
+`mma.m16n8k64.kind::mxf4nvf4` path requires **both** operands in E2M1, i.e. `W4A4`. It would remove
+the dequant entirely, but quantizing activations to FP4 changes the greedy argmax over a
+500-token edit, so it cannot keep the `exact` gate that this path is held to — and per the table
+above the dequant is not the bottleneck anyway.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
@@ -275,6 +328,7 @@ Every major optimization committed to `main`, with its exact engineering mechani
 - **3-Model Official Chat Template Parity (`57e7e72`, `dc1f9cf`)**: multi-turn `reasoning_content` preserved on `Inkling-2-Mini` / `Qwen3.8-27B` / `Raon-1-Mini`; Qwen3.8 XML `tool_calls` re-serialization fix, per-line `<tools>` + `<IMPORTANT>`, consecutive `tool` response grouping; multimodal parity; Raon-1 `16 MiB` `scratch` buffer; official `temperature=1.0` defaults — **`3/3` multi-turn recall PASS** (see §1.10).
 - **Wave 19 (M5)**: Qwen3.8 full-attention prefill rewritten as Blackwell `mma.m16n8k16` flash attention (`q38_full_attn_prefill_tc_kernel`) — the 16 full-attention layers alone had accounted for `5.6 s` of an `8.0 s` 19.3K prefill at scalar FP32 rates. Live HTTP: `19,284` tok prefill **`8,035 → 4,617 ms` (`2,402 → 4,177 tok/s`, `1.74×`)** and `5,213` tok **`1,307 → 950 ms` (`+38%`)**, needle `7391` **2/2 PASS**, decode unchanged (see §1.11).
 - **Wave 19 (M5)**: `q38_full_attn_prefill_tc_kernel` — Blackwell `mma.m16n8k16` FP16/FP32-accumulate flash-attention prefill for Qwen3.8's 16 full-attention layers (tile-level online softmax, 4-warp 64-dim slices, smem K/V staging) replacing the scalar-FP32 per-token kernel that was 72% of a 19.3K prefill → **19.3K prefill `8,422 → 4,617 ms` (`2,290 → 4,177 tok/s`, −45%)** and **5.2K `1,306.7 → 950 ms` (`3,973 → 5,489 tok/s`)**, Needle 2/2 (see §1.11).
+- **Wave 21**: wide `B=9..32` GEMV kernels (`linear_nvfp4_tc_wide`, `linear_fp8_tc_wide`, `fused_nvfp4_gate_up_swiglu_tc_wide`) rebuilt as **32 rows/block with two row groups per warp**, so one `x` fragment serves 32 rows instead of 16 — the same kernel was at `455 GB/s` against a `1,711 GB/s` streaming ceiling purely from re-reading activations (bit-identical results, verified byte-for-byte) → wide GEMV **`2.60 → 0.97 ms` (`2.69×`)**, live `edit_code` **`981.6 → 1,048.0 tok/s` (+6.8%)**, `edit_jsonl` **`1,006.4 → 1,086.2 tok/s` (+7.9%)**, exact **5/5** (see §1.14).
 
 ---
 

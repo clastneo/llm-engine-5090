@@ -692,6 +692,13 @@ fused_fp8_gate_up_swiglu_tc_kernel(
 }
 
 // Blackwell Tensor Core mma.sync.aligned.m16n8k16 Wide NVFP4 GEMV (B = 9..32, reads weights ONCE!)
+//
+// 32 output rows per block, two row groups per warp. Each warp keeps the original k partition
+// (base_c = warp * 4, stride 16), so every dot product accumulates in exactly the same order as
+// the 16-row version and the results stay bit-identical. What changes is the m16n8k16 activation
+// fragment: it is now reused by a second row group instead of being reloaded per 16 rows, which
+// halves both the load instructions and the L1/L2 sectors spent re-reading x. That re-read, not
+// the NVFP4 dequant, is what bounds this kernel (dequant-only runs ~2x faster than the full loop).
 template <int TILES_B>
 __global__ void __launch_bounds__(128)
 linear_nvfp4_tc_wide_kernel(
@@ -708,72 +715,103 @@ linear_nvfp4_tc_wide_kernel(
     int g = lane >> 2;
     int t = lane & 3;
 
-    int row_base = blockIdx.x * 16;
+    int row_base = blockIdx.x * 32;
     int r0 = row_base + g;
     int r1 = r0 + 8;
+    int r2 = r0 + 16;
+    int r3 = r0 + 24;
     bool v0 = (r0 < N);
     bool v1 = (r1 < N);
+    bool v2 = (r2 < N);
+    bool v3 = (r3 < N);
 
     const uint4* wr0 = reinterpret_cast<const uint4*>(w_data + (size_t)(v0 ? r0 : 0) * (K >> 1));
     const uint4* wr1 = reinterpret_cast<const uint4*>(w_data + (size_t)(v1 ? r1 : 0) * (K >> 1));
+    const uint4* wr2 = reinterpret_cast<const uint4*>(w_data + (size_t)(v2 ? r2 : 0) * (K >> 1));
+    const uint4* wr3 = reinterpret_cast<const uint4*>(w_data + (size_t)(v3 ? r3 : 0) * (K >> 1));
     const uint16_t* sr0 = reinterpret_cast<const uint16_t*>(w_scales + (size_t)(v0 ? r0 : 0) * (K >> 4));
     const uint16_t* sr1 = reinterpret_cast<const uint16_t*>(w_scales + (size_t)(v1 ? r1 : 0) * (K >> 4));
+    const uint16_t* sr2 = reinterpret_cast<const uint16_t*>(w_scales + (size_t)(v2 ? r2 : 0) * (K >> 4));
+    const uint16_t* sr3 = reinterpret_cast<const uint16_t*>(w_scales + (size_t)(v3 ? r3 : 0) * (K >> 4));
 
     int n_chunks32 = K >> 5;
     float d0[TILES_B], d1[TILES_B], d2[TILES_B], d3[TILES_B];
+    float e0[TILES_B], e1[TILES_B], e2[TILES_B], e3[TILES_B];
     #pragma unroll
-    for (int tb = 0; tb < TILES_B; ++tb) { d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f; }
+    for (int tb = 0; tb < TILES_B; ++tb) {
+        d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f;
+        e0[tb] = 0.0f; e1[tb] = 0.0f; e2[tb] = 0.0f; e3[tb] = 0.0f;
+    }
 
     for (int base_c = warp * 4; base_c < n_chunks32; base_c += 16) {
         int c = base_c + t;
         bool vc = (c < n_chunks32);
         uint4 raw0 = (v0 && vc) ? ld_stream_u4(wr0 + c) : make_uint4(0u, 0u, 0u, 0u);
         uint4 raw1 = (v1 && vc) ? ld_stream_u4(wr1 + c) : make_uint4(0u, 0u, 0u, 0u);
-        __half2 hsc0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr0 + c)) : __float2half2_rn(0.0f);
-        __half2 hsc1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr1 + c)) : __float2half2_rn(0.0f);
-        __half2 s0_lo = __low2half2(hsc0), s0_hi = __high2half2(hsc0);
-        __half2 s1_lo = __low2half2(hsc1), s1_hi = __high2half2(hsc1);
+        uint4 raw2 = (v2 && vc) ? ld_stream_u4(wr2 + c) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw3 = (v3 && vc) ? ld_stream_u4(wr3 + c) : make_uint4(0u, 0u, 0u, 0u);
+        __half2 h0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr0 + c)) : __float2half2_rn(0.0f);
+        __half2 h1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr1 + c)) : __float2half2_rn(0.0f);
+        __half2 h2 = (v2 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr2 + c)) : __float2half2_rn(0.0f);
+        __half2 h3 = (v3 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(sr3 + c)) : __float2half2_rn(0.0f);
+        __half2 l0 = __low2half2(h0), l1 = __low2half2(h1), l2 = __low2half2(h2), l3 = __low2half2(h3);
+        __half2 u0 = __high2half2(h0), u1 = __high2half2(h1), u2 = __high2half2(h2), u3 = __high2half2(h3);
 
-        auto step8_wide = [&](uint32_t w0, uint32_t w1, __half2 sc0, __half2 sc1, int k_sub) {
-            __half2 a0, a1, a2, a3, b0, b1, b2, b3;
-            cvt_e2m1x8_to_half2x4(w0, a0, a1, a2, a3);
-            cvt_e2m1x8_to_half2x4(w1, b0, b1, b2, b3);
-            a0 = __hmul2(a0, sc0); a1 = __hmul2(a1, sc0); a2 = __hmul2(a2, sc0); a3 = __hmul2(a3, sc0);
-            b0 = __hmul2(b0, sc1); b1 = __hmul2(b1, sc1); b2 = __hmul2(b2, sc1); b3 = __hmul2(b3, sc1);
-            uint32_t ua0 = *reinterpret_cast<uint32_t*>(&a0), ub0 = *reinterpret_cast<uint32_t*>(&b0);
-            uint32_t ua1 = *reinterpret_cast<uint32_t*>(&a1), ub1 = *reinterpret_cast<uint32_t*>(&b1);
-            uint32_t ua2 = *reinterpret_cast<uint32_t*>(&a2), ub2 = *reinterpret_cast<uint32_t*>(&b2);
-            uint32_t ua3 = *reinterpret_cast<uint32_t*>(&a3), ub3 = *reinterpret_cast<uint32_t*>(&b3);
-            #pragma unroll
-            for (int tb = 0; tb < TILES_B; ++tb) {
-                int bg = tb * 8 + g;
-                uint4 xq = (bg < B && vc) ? __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)bg * K + k_sub)) : make_uint4(0u, 0u, 0u, 0u);
-                mma_m16n8k16_f32_f16(d0[tb], d1[tb], d2[tb], d3[tb], ua0, ub0, ua1, ub1, xq.x, xq.y, d0[tb], d1[tb], d2[tb], d3[tb]);
-                mma_m16n8k16_f32_f16(d0[tb], d1[tb], d2[tb], d3[tb], ua2, ub2, ua3, ub3, xq.z, xq.w, d0[tb], d1[tb], d2[tb], d3[tb]);
-            }
-        };
+        Packed8 fa0 = nvfp4_pack8(raw0.x, raw1.x, l0, l1);
+        Packed8 fa1 = nvfp4_pack8(raw0.y, raw1.y, l0, l1);
+        Packed8 fa2 = nvfp4_pack8(raw0.z, raw1.z, u0, u1);
+        Packed8 fa3 = nvfp4_pack8(raw0.w, raw1.w, u0, u1);
+        Packed8 fb0 = nvfp4_pack8(raw2.x, raw3.x, l2, l3);
+        Packed8 fb1 = nvfp4_pack8(raw2.y, raw3.y, l2, l3);
+        Packed8 fb2 = nvfp4_pack8(raw2.z, raw3.z, u2, u3);
+        Packed8 fb3 = nvfp4_pack8(raw2.w, raw3.w, u2, u3);
+
         int koff = c << 5;
-        step8_wide(raw0.x, raw1.x, s0_lo, s1_lo, koff + 0);
-        step8_wide(raw0.y, raw1.y, s0_lo, s1_lo, koff + 8);
-        step8_wide(raw0.z, raw1.z, s0_hi, s1_hi, koff + 16);
-        step8_wide(raw0.w, raw1.w, s0_hi, s1_hi, koff + 24);
+        #pragma unroll
+        for (int tb = 0; tb < TILES_B; ++tb) {
+            int bg = tb * 8 + g;
+            bool vx = (bg < B && vc);
+            const __half* xp = x_h + (size_t)bg * K + koff;
+            uint4 xa = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 0)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xb = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 8)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xc = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 16)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xd = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 24)) : make_uint4(0u, 0u, 0u, 0u);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa0, xa);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb0, xa);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa1, xb);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb1, xb);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa2, xc);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb2, xc);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa3, xd);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb3, xd);
+        }
     }
 
-    __shared__ float sm[4][16][8];
+    __shared__ float sm[4][32][8];
     int r_loc = tid >> 3;
     int b_loc = tid & 7;
-    int out_row = row_base + r_loc;
     #pragma unroll
     for (int tb = 0; tb < TILES_B; ++tb) {
         sm[warp][g][t * 2 + 0] = d0[tb];
         sm[warp][g][t * 2 + 1] = d1[tb];
         sm[warp][g + 8][t * 2 + 0] = d2[tb];
         sm[warp][g + 8][t * 2 + 1] = d3[tb];
+        sm[warp][g + 16][t * 2 + 0] = e0[tb];
+        sm[warp][g + 16][t * 2 + 1] = e1[tb];
+        sm[warp][g + 24][t * 2 + 0] = e2[tb];
+        sm[warp][g + 24][t * 2 + 1] = e3[tb];
         __syncthreads();
         int bg = tb * 8 + b_loc;
-        if (bg < B && out_row < N) {
-            float s = (sm[0][r_loc][b_loc] + sm[1][r_loc][b_loc] + sm[2][r_loc][b_loc] + sm[3][r_loc][b_loc]) * global_scale;
-            y[(size_t)bg * N + out_row] = s;
+        if (bg < B) {
+            #pragma unroll
+            for (int half_rows = 0; half_rows < 2; ++half_rows) {
+                int rl = r_loc + half_rows * 16;
+                int out_row = row_base + rl;
+                if (out_row < N) {
+                    float s = (sm[0][rl][b_loc] + sm[1][rl][b_loc] + sm[2][rl][b_loc] + sm[3][rl][b_loc]) * global_scale;
+                    y[(size_t)bg * N + out_row] = s;
+                }
+            }
         }
         __syncthreads();
     }
@@ -781,6 +819,7 @@ linear_nvfp4_tc_wide_kernel(
 }
 
 // Blackwell Tensor Core mma.sync.aligned.m16n8k16 Wide FP8 GEMV (B = 9..32, reads weights ONCE!)
+// Same 32-row / two-row-group structure as the NVFP4 wide kernel above (bit-identical results).
 template <int TILES_B>
 __global__ void __launch_bounds__(128)
 linear_fp8_tc_wide_kernel(
@@ -796,67 +835,88 @@ linear_fp8_tc_wide_kernel(
     int g = lane >> 2;
     int t = lane & 3;
 
-    int row_base = blockIdx.x * 16;
+    int row_base = blockIdx.x * 32;
     int r0 = row_base + g;
     int r1 = r0 + 8;
+    int r2 = r0 + 16;
+    int r3 = r0 + 24;
     bool v0 = (r0 < N);
     bool v1 = (r1 < N);
+    bool v2 = (r2 < N);
+    bool v3 = (r3 < N);
 
     const uint4* wr0 = reinterpret_cast<const uint4*>(w_data + (size_t)(v0 ? r0 : 0) * K);
     const uint4* wr1 = reinterpret_cast<const uint4*>(w_data + (size_t)(v1 ? r1 : 0) * K);
+    const uint4* wr2 = reinterpret_cast<const uint4*>(w_data + (size_t)(v2 ? r2 : 0) * K);
+    const uint4* wr3 = reinterpret_cast<const uint4*>(w_data + (size_t)(v3 ? r3 : 0) * K);
 
     int n_chunks16 = K >> 4;
     float d0[TILES_B], d1[TILES_B], d2[TILES_B], d3[TILES_B];
+    float e0[TILES_B], e1[TILES_B], e2[TILES_B], e3[TILES_B];
     #pragma unroll
-    for (int tb = 0; tb < TILES_B; ++tb) { d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f; }
+    for (int tb = 0; tb < TILES_B; ++tb) {
+        d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f;
+        e0[tb] = 0.0f; e1[tb] = 0.0f; e2[tb] = 0.0f; e3[tb] = 0.0f;
+    }
 
     for (int base_c = warp * 4; base_c < n_chunks16; base_c += 16) {
         int c = base_c + t;
         bool vc = (c < n_chunks16);
         uint4 raw0 = (v0 && vc) ? ld_stream_u4(wr0 + c) : make_uint4(0u, 0u, 0u, 0u);
         uint4 raw1 = (v1 && vc) ? ld_stream_u4(wr1 + c) : make_uint4(0u, 0u, 0u, 0u);
-        auto step8_fp8 = [&](uint32_t w0_lo, uint32_t w0_hi, uint32_t w1_lo, uint32_t w1_hi, int k_sub) {
-            __half2 a0 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_lo & 0xFFFFu));
-            __half2 a1 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_lo >> 16));
-            __half2 a2 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_hi & 0xFFFFu));
-            __half2 a3 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_hi >> 16));
-            __half2 b0 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_lo & 0xFFFFu));
-            __half2 b1 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_lo >> 16));
-            __half2 b2 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_hi & 0xFFFFu));
-            __half2 b3 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_hi >> 16));
-            uint32_t ua0 = *reinterpret_cast<uint32_t*>(&a0), ub0 = *reinterpret_cast<uint32_t*>(&b0);
-            uint32_t ua1 = *reinterpret_cast<uint32_t*>(&a1), ub1 = *reinterpret_cast<uint32_t*>(&b1);
-            uint32_t ua2 = *reinterpret_cast<uint32_t*>(&a2), ub2 = *reinterpret_cast<uint32_t*>(&b2);
-            uint32_t ua3 = *reinterpret_cast<uint32_t*>(&a3), ub3 = *reinterpret_cast<uint32_t*>(&b3);
-            #pragma unroll
-            for (int tb = 0; tb < TILES_B; ++tb) {
-                int bg = tb * 8 + g;
-                uint4 xq = (bg < B && vc) ? __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)bg * K + k_sub)) : make_uint4(0u, 0u, 0u, 0u);
-                mma_m16n8k16_f32_f16(d0[tb], d1[tb], d2[tb], d3[tb], ua0, ub0, ua1, ub1, xq.x, xq.y, d0[tb], d1[tb], d2[tb], d3[tb]);
-                mma_m16n8k16_f32_f16(d0[tb], d1[tb], d2[tb], d3[tb], ua2, ub2, ua3, ub3, xq.z, xq.w, d0[tb], d1[tb], d2[tb], d3[tb]);
-            }
-        };
+        uint4 raw2 = (v2 && vc) ? ld_stream_u4(wr2 + c) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw3 = (v3 && vc) ? ld_stream_u4(wr3 + c) : make_uint4(0u, 0u, 0u, 0u);
+        Packed8 fa_lo = fp8_pack8(raw0.x, raw0.y, raw1.x, raw1.y);
+        Packed8 fa_hi = fp8_pack8(raw0.z, raw0.w, raw1.z, raw1.w);
+        Packed8 fb_lo = fp8_pack8(raw2.x, raw2.y, raw3.x, raw3.y);
+        Packed8 fb_hi = fp8_pack8(raw2.z, raw2.w, raw3.z, raw3.w);
+
         int koff = c << 4;
-        step8_fp8(raw0.x, raw0.y, raw1.x, raw1.y, koff + 0);
-        step8_fp8(raw0.z, raw0.w, raw1.z, raw1.w, koff + 8);
+        #pragma unroll
+        for (int tb = 0; tb < TILES_B; ++tb) {
+            int bg = tb * 8 + g;
+            bool vx = (bg < B && vc);
+            const __half* xp = x_h + (size_t)bg * K + koff;
+            uint4 xa = vx ? __ldg(reinterpret_cast<const uint4*>(xp)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xb = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 8)) : make_uint4(0u, 0u, 0u, 0u);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa_lo, xa);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb_lo, xa);
+            mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa_hi, xb);
+            mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb_hi, xb);
+        }
     }
 
-    __shared__ float sm[4][16][8];
+    __shared__ float sm[4][32][8];
     int r_loc = tid >> 3;
     int b_loc = tid & 7;
-    int out_row = row_base + r_loc;
-    float rsc = (out_row < N) ? __ldg(row_scales + out_row) : 0.0f;
+    float rsc[2];
+    int orow[2];
+    #pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+        orow[hr] = row_base + r_loc + hr * 16;
+        rsc[hr] = (orow[hr] < N) ? __ldg(row_scales + orow[hr]) : 0.0f;
+    }
     #pragma unroll
     for (int tb = 0; tb < TILES_B; ++tb) {
         sm[warp][g][t * 2 + 0] = d0[tb];
         sm[warp][g][t * 2 + 1] = d1[tb];
         sm[warp][g + 8][t * 2 + 0] = d2[tb];
         sm[warp][g + 8][t * 2 + 1] = d3[tb];
+        sm[warp][g + 16][t * 2 + 0] = e0[tb];
+        sm[warp][g + 16][t * 2 + 1] = e1[tb];
+        sm[warp][g + 24][t * 2 + 0] = e2[tb];
+        sm[warp][g + 24][t * 2 + 1] = e3[tb];
         __syncthreads();
         int bg = tb * 8 + b_loc;
-        if (bg < B && out_row < N) {
-            float s = (sm[0][r_loc][b_loc] + sm[1][r_loc][b_loc] + sm[2][r_loc][b_loc] + sm[3][r_loc][b_loc]) * rsc;
-            y[(size_t)bg * N + out_row] = s;
+        if (bg < B) {
+            #pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+                int rl = r_loc + hr * 16;
+                if (orow[hr] < N) {
+                    float s = (sm[0][rl][b_loc] + sm[1][rl][b_loc] + sm[2][rl][b_loc] + sm[3][rl][b_loc]) * rsc[hr];
+                    y[(size_t)bg * N + orow[hr]] = s;
+                }
+            }
         }
         __syncthreads();
     }
@@ -864,6 +924,10 @@ linear_fp8_tc_wide_kernel(
 }
 
 // Blackwell Tensor Core Wide Fused B=9..32 NVFP4 Gate+Up+SwiGLU -> FP16 (2-pass low-reg, reads weights ONCE!)
+//
+// 32 output rows per block: both the gate pass and the up pass reuse one 8-batch activation
+// fragment across two row groups (same reasoning as the wide GEMV above - the fragment reload,
+// not the dequant, is the bound). k partition per warp is unchanged, so results are bit-identical.
 template <int TILES_B>
 __global__ void __launch_bounds__(128)
 fused_nvfp4_gate_up_swiglu_tc_wide_kernel(
@@ -883,74 +947,108 @@ fused_nvfp4_gate_up_swiglu_tc_wide_kernel(
     int g = lane >> 2;
     int t = lane & 3;
 
-    int row_base = blockIdx.x * 16;
+    int row_base = blockIdx.x * 32;
     int r0 = row_base + g;
     int r1 = r0 + 8;
+    int r2 = r0 + 16;
+    int r3 = r0 + 24;
     bool v0 = (r0 < N);
     bool v1 = (r1 < N);
+    bool v2 = (r2 < N);
+    bool v3 = (r3 < N);
     int n_chunks32 = K >> 5;
     int r_loc = tid >> 3;
     int b_loc = tid & 7;
-    int out_row = row_base + r_loc;
 
-    __shared__ float sm[4][16][8];
-    __shared__ float sm_sg[16][TILES_B * 8];
+    __shared__ float sm[4][32][8];
+    __shared__ float sm_sg[32][TILES_B * 8];
+    int rowo[2];
+    #pragma unroll
+    for (int hr = 0; hr < 2; ++hr) rowo[hr] = row_base + r_loc + hr * 16;
 
     // Pass 1: Gate -> silu(g) stored in sm_sg (frees all gate accumulators before Up pass -> 0 spills!)
     {
         const uint4* gr0 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v0 ? r0 : 0) * (K >> 1));
         const uint4* gr1 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v1 ? r1 : 0) * (K >> 1));
+        const uint4* gr2 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v2 ? r2 : 0) * (K >> 1));
+        const uint4* gr3 = reinterpret_cast<const uint4*>(wg_data + (size_t)(v3 ? r3 : 0) * (K >> 1));
         const uint16_t* gsr0 = reinterpret_cast<const uint16_t*>(wg_scales + (size_t)(v0 ? r0 : 0) * (K >> 4));
         const uint16_t* gsr1 = reinterpret_cast<const uint16_t*>(wg_scales + (size_t)(v1 ? r1 : 0) * (K >> 4));
+        const uint16_t* gsr2 = reinterpret_cast<const uint16_t*>(wg_scales + (size_t)(v2 ? r2 : 0) * (K >> 4));
+        const uint16_t* gsr3 = reinterpret_cast<const uint16_t*>(wg_scales + (size_t)(v3 ? r3 : 0) * (K >> 4));
 
-        float dg0[TILES_B], dg1[TILES_B], dg2[TILES_B], dg3[TILES_B];
+        float d0[TILES_B], d1[TILES_B], d2[TILES_B], d3[TILES_B];
+        float e0[TILES_B], e1[TILES_B], e2[TILES_B], e3[TILES_B];
         #pragma unroll
-        for (int tb = 0; tb < TILES_B; ++tb) { dg0[tb] = 0.0f; dg1[tb] = 0.0f; dg2[tb] = 0.0f; dg3[tb] = 0.0f; }
+        for (int tb = 0; tb < TILES_B; ++tb) {
+            d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f;
+            e0[tb] = 0.0f; e1[tb] = 0.0f; e2[tb] = 0.0f; e3[tb] = 0.0f;
+        }
 
         for (int base_c = warp * 4; base_c < n_chunks32; base_c += 16) {
             int c = base_c + t;
             bool vc = (c < n_chunks32);
             uint4 raw0 = (v0 && vc) ? ld_stream_u4(gr0 + c) : make_uint4(0u, 0u, 0u, 0u);
             uint4 raw1 = (v1 && vc) ? ld_stream_u4(gr1 + c) : make_uint4(0u, 0u, 0u, 0u);
-            __half2 hsc0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr0 + c)) : __float2half2_rn(0.0f);
-            __half2 hsc1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr1 + c)) : __float2half2_rn(0.0f);
-            __half2 s0_lo = __low2half2(hsc0), s0_hi = __high2half2(hsc0);
-            __half2 s1_lo = __low2half2(hsc1), s1_hi = __high2half2(hsc1);
-            auto step8 = [&](uint32_t w0, uint32_t w1, __half2 sc0, __half2 sc1, int k_sub) {
-                __half2 a0, a1, a2, a3, b0, b1, b2, b3;
-                cvt_e2m1x8_to_half2x4(w0, a0, a1, a2, a3);
-                cvt_e2m1x8_to_half2x4(w1, b0, b1, b2, b3);
-                a0 = __hmul2(a0, sc0); a1 = __hmul2(a1, sc0); a2 = __hmul2(a2, sc0); a3 = __hmul2(a3, sc0);
-                b0 = __hmul2(b0, sc1); b1 = __hmul2(b1, sc1); b2 = __hmul2(b2, sc1); b3 = __hmul2(b3, sc1);
-                uint32_t ua0 = *reinterpret_cast<uint32_t*>(&a0), ub0 = *reinterpret_cast<uint32_t*>(&b0);
-                uint32_t ua1 = *reinterpret_cast<uint32_t*>(&a1), ub1 = *reinterpret_cast<uint32_t*>(&b1);
-                uint32_t ua2 = *reinterpret_cast<uint32_t*>(&a2), ub2 = *reinterpret_cast<uint32_t*>(&b2);
-                uint32_t ua3 = *reinterpret_cast<uint32_t*>(&a3), ub3 = *reinterpret_cast<uint32_t*>(&b3);
-                #pragma unroll
-                for (int tb = 0; tb < TILES_B; ++tb) {
-                    int bg = tb * 8 + g;
-                    uint4 xq = (bg < B && vc) ? __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)bg * K + k_sub)) : make_uint4(0u, 0u, 0u, 0u);
-                    mma_m16n8k16_f32_f16(dg0[tb], dg1[tb], dg2[tb], dg3[tb], ua0, ub0, ua1, ub1, xq.x, xq.y, dg0[tb], dg1[tb], dg2[tb], dg3[tb]);
-                    mma_m16n8k16_f32_f16(dg0[tb], dg1[tb], dg2[tb], dg3[tb], ua2, ub2, ua3, ub3, xq.z, xq.w, dg0[tb], dg1[tb], dg2[tb], dg3[tb]);
-                }
-            };
+            uint4 raw2 = (v2 && vc) ? ld_stream_u4(gr2 + c) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw3 = (v3 && vc) ? ld_stream_u4(gr3 + c) : make_uint4(0u, 0u, 0u, 0u);
+            __half2 h0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr0 + c)) : __float2half2_rn(0.0f);
+            __half2 h1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr1 + c)) : __float2half2_rn(0.0f);
+            __half2 h2 = (v2 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr2 + c)) : __float2half2_rn(0.0f);
+            __half2 h3 = (v3 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(gsr3 + c)) : __float2half2_rn(0.0f);
+            __half2 l0 = __low2half2(h0), l1 = __low2half2(h1), l2 = __low2half2(h2), l3 = __low2half2(h3);
+            __half2 u0 = __high2half2(h0), u1 = __high2half2(h1), u2 = __high2half2(h2), u3 = __high2half2(h3);
+
+            Packed8 fa0 = nvfp4_pack8(raw0.x, raw1.x, l0, l1);
+            Packed8 fa1 = nvfp4_pack8(raw0.y, raw1.y, l0, l1);
+            Packed8 fa2 = nvfp4_pack8(raw0.z, raw1.z, u0, u1);
+            Packed8 fa3 = nvfp4_pack8(raw0.w, raw1.w, u0, u1);
+            Packed8 fb0 = nvfp4_pack8(raw2.x, raw3.x, l2, l3);
+            Packed8 fb1 = nvfp4_pack8(raw2.y, raw3.y, l2, l3);
+            Packed8 fb2 = nvfp4_pack8(raw2.z, raw3.z, u2, u3);
+            Packed8 fb3 = nvfp4_pack8(raw2.w, raw3.w, u2, u3);
+
             int koff = c << 5;
-            step8(raw0.x, raw1.x, s0_lo, s1_lo, koff + 0);
-            step8(raw0.y, raw1.y, s0_lo, s1_lo, koff + 8);
-            step8(raw0.z, raw1.z, s0_hi, s1_hi, koff + 16);
-            step8(raw0.w, raw1.w, s0_hi, s1_hi, koff + 24);
+            #pragma unroll
+            for (int tb = 0; tb < TILES_B; ++tb) {
+                int bg = tb * 8 + g;
+                bool vx = (bg < B && vc);
+                const __half* xp = x_h + (size_t)bg * K + koff;
+                uint4 xa = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 0)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xb = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 8)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xc = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 16)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xd = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 24)) : make_uint4(0u, 0u, 0u, 0u);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa0, xa);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb0, xa);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa1, xb);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb1, xb);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa2, xc);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb2, xc);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa3, xd);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb3, xd);
+            }
         }
         #pragma unroll
         for (int tb = 0; tb < TILES_B; ++tb) {
-            sm[warp][g][t * 2 + 0] = dg0[tb];
-            sm[warp][g][t * 2 + 1] = dg1[tb];
-            sm[warp][g + 8][t * 2 + 0] = dg2[tb];
-            sm[warp][g + 8][t * 2 + 1] = dg3[tb];
+            sm[warp][g][t * 2 + 0] = d0[tb];
+            sm[warp][g][t * 2 + 1] = d1[tb];
+            sm[warp][g + 8][t * 2 + 0] = d2[tb];
+            sm[warp][g + 8][t * 2 + 1] = d3[tb];
+            sm[warp][g + 16][t * 2 + 0] = e0[tb];
+            sm[warp][g + 16][t * 2 + 1] = e1[tb];
+            sm[warp][g + 24][t * 2 + 0] = e2[tb];
+            sm[warp][g + 24][t * 2 + 1] = e3[tb];
             __syncthreads();
             int bg = tb * 8 + b_loc;
-            if (bg < B && out_row < N) {
-                float gv = (sm[0][r_loc][b_loc] + sm[1][r_loc][b_loc] + sm[2][r_loc][b_loc] + sm[3][r_loc][b_loc]) * wg_gscale;
-                sm_sg[r_loc][bg] = gv * fast_sigmoid(gv);
+            if (bg < B) {
+                #pragma unroll
+                for (int hr = 0; hr < 2; ++hr) {
+                    int rl = r_loc + hr * 16;
+                    if (rowo[hr] < N) {
+                        float gv = (sm[0][rl][b_loc] + sm[1][rl][b_loc] + sm[2][rl][b_loc] + sm[3][rl][b_loc]) * wg_gscale;
+                        sm_sg[rl][bg] = gv * fast_sigmoid(gv);
+                    }
+                }
             }
             __syncthreads();
         }
@@ -960,57 +1058,85 @@ fused_nvfp4_gate_up_swiglu_tc_wide_kernel(
     {
         const uint4* ur0 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v0 ? r0 : 0) * (K >> 1));
         const uint4* ur1 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v1 ? r1 : 0) * (K >> 1));
+        const uint4* ur2 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v2 ? r2 : 0) * (K >> 1));
+        const uint4* ur3 = reinterpret_cast<const uint4*>(wu_data + (size_t)(v3 ? r3 : 0) * (K >> 1));
         const uint16_t* usr0 = reinterpret_cast<const uint16_t*>(wu_scales + (size_t)(v0 ? r0 : 0) * (K >> 4));
         const uint16_t* usr1 = reinterpret_cast<const uint16_t*>(wu_scales + (size_t)(v1 ? r1 : 0) * (K >> 4));
+        const uint16_t* usr2 = reinterpret_cast<const uint16_t*>(wu_scales + (size_t)(v2 ? r2 : 0) * (K >> 4));
+        const uint16_t* usr3 = reinterpret_cast<const uint16_t*>(wu_scales + (size_t)(v3 ? r3 : 0) * (K >> 4));
 
-        float du0[TILES_B], du1[TILES_B], du2[TILES_B], du3[TILES_B];
+        float d0[TILES_B], d1[TILES_B], d2[TILES_B], d3[TILES_B];
+        float e0[TILES_B], e1[TILES_B], e2[TILES_B], e3[TILES_B];
         #pragma unroll
-        for (int tb = 0; tb < TILES_B; ++tb) { du0[tb] = 0.0f; du1[tb] = 0.0f; du2[tb] = 0.0f; du3[tb] = 0.0f; }
+        for (int tb = 0; tb < TILES_B; ++tb) {
+            d0[tb] = 0.0f; d1[tb] = 0.0f; d2[tb] = 0.0f; d3[tb] = 0.0f;
+            e0[tb] = 0.0f; e1[tb] = 0.0f; e2[tb] = 0.0f; e3[tb] = 0.0f;
+        }
 
         for (int base_c = warp * 4; base_c < n_chunks32; base_c += 16) {
             int c = base_c + t;
             bool vc = (c < n_chunks32);
             uint4 raw0 = (v0 && vc) ? ld_stream_u4(ur0 + c) : make_uint4(0u, 0u, 0u, 0u);
             uint4 raw1 = (v1 && vc) ? ld_stream_u4(ur1 + c) : make_uint4(0u, 0u, 0u, 0u);
-            __half2 hsc0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr0 + c)) : __float2half2_rn(0.0f);
-            __half2 hsc1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr1 + c)) : __float2half2_rn(0.0f);
-            __half2 s0_lo = __low2half2(hsc0), s0_hi = __high2half2(hsc0);
-            __half2 s1_lo = __low2half2(hsc1), s1_hi = __high2half2(hsc1);
-            auto step8 = [&](uint32_t w0, uint32_t w1, __half2 sc0, __half2 sc1, int k_sub) {
-                __half2 a0, a1, a2, a3, b0, b1, b2, b3;
-                cvt_e2m1x8_to_half2x4(w0, a0, a1, a2, a3);
-                cvt_e2m1x8_to_half2x4(w1, b0, b1, b2, b3);
-                a0 = __hmul2(a0, sc0); a1 = __hmul2(a1, sc0); a2 = __hmul2(a2, sc0); a3 = __hmul2(a3, sc0);
-                b0 = __hmul2(b0, sc1); b1 = __hmul2(b1, sc1); b2 = __hmul2(b2, sc1); b3 = __hmul2(b3, sc1);
-                uint32_t ua0 = *reinterpret_cast<uint32_t*>(&a0), ub0 = *reinterpret_cast<uint32_t*>(&b0);
-                uint32_t ua1 = *reinterpret_cast<uint32_t*>(&a1), ub1 = *reinterpret_cast<uint32_t*>(&b1);
-                uint32_t ua2 = *reinterpret_cast<uint32_t*>(&a2), ub2 = *reinterpret_cast<uint32_t*>(&b2);
-                uint32_t ua3 = *reinterpret_cast<uint32_t*>(&a3), ub3 = *reinterpret_cast<uint32_t*>(&b3);
-                #pragma unroll
-                for (int tb = 0; tb < TILES_B; ++tb) {
-                    int bg = tb * 8 + g;
-                    uint4 xq = (bg < B && vc) ? __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)bg * K + k_sub)) : make_uint4(0u, 0u, 0u, 0u);
-                    mma_m16n8k16_f32_f16(du0[tb], du1[tb], du2[tb], du3[tb], ua0, ub0, ua1, ub1, xq.x, xq.y, du0[tb], du1[tb], du2[tb], du3[tb]);
-                    mma_m16n8k16_f32_f16(du0[tb], du1[tb], du2[tb], du3[tb], ua2, ub2, ua3, ub3, xq.z, xq.w, du0[tb], du1[tb], du2[tb], du3[tb]);
-                }
-            };
+            uint4 raw2 = (v2 && vc) ? ld_stream_u4(ur2 + c) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw3 = (v3 && vc) ? ld_stream_u4(ur3 + c) : make_uint4(0u, 0u, 0u, 0u);
+            __half2 h0 = (v0 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr0 + c)) : __float2half2_rn(0.0f);
+            __half2 h1 = (v1 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr1 + c)) : __float2half2_rn(0.0f);
+            __half2 h2 = (v2 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr2 + c)) : __float2half2_rn(0.0f);
+            __half2 h3 = (v3 && vc) ? cvt_e4m3x2_to_half2(ld_scale_u16(usr3 + c)) : __float2half2_rn(0.0f);
+            __half2 l0 = __low2half2(h0), l1 = __low2half2(h1), l2 = __low2half2(h2), l3 = __low2half2(h3);
+            __half2 u0 = __high2half2(h0), u1 = __high2half2(h1), u2 = __high2half2(h2), u3 = __high2half2(h3);
+
+            Packed8 fa0 = nvfp4_pack8(raw0.x, raw1.x, l0, l1);
+            Packed8 fa1 = nvfp4_pack8(raw0.y, raw1.y, l0, l1);
+            Packed8 fa2 = nvfp4_pack8(raw0.z, raw1.z, u0, u1);
+            Packed8 fa3 = nvfp4_pack8(raw0.w, raw1.w, u0, u1);
+            Packed8 fb0 = nvfp4_pack8(raw2.x, raw3.x, l2, l3);
+            Packed8 fb1 = nvfp4_pack8(raw2.y, raw3.y, l2, l3);
+            Packed8 fb2 = nvfp4_pack8(raw2.z, raw3.z, u2, u3);
+            Packed8 fb3 = nvfp4_pack8(raw2.w, raw3.w, u2, u3);
+
             int koff = c << 5;
-            step8(raw0.x, raw1.x, s0_lo, s1_lo, koff + 0);
-            step8(raw0.y, raw1.y, s0_lo, s1_lo, koff + 8);
-            step8(raw0.z, raw1.z, s0_hi, s1_hi, koff + 16);
-            step8(raw0.w, raw1.w, s0_hi, s1_hi, koff + 24);
+            #pragma unroll
+            for (int tb = 0; tb < TILES_B; ++tb) {
+                int bg = tb * 8 + g;
+                bool vx = (bg < B && vc);
+                const __half* xp = x_h + (size_t)bg * K + koff;
+                uint4 xa = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 0)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xb = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 8)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xc = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 16)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xd = vx ? __ldg(reinterpret_cast<const uint4*>(xp + 24)) : make_uint4(0u, 0u, 0u, 0u);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa0, xa);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb0, xa);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa1, xb);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb1, xb);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa2, xc);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb2, xc);
+                mma_pack8(d0[tb], d1[tb], d2[tb], d3[tb], fa3, xd);
+                mma_pack8(e0[tb], e1[tb], e2[tb], e3[tb], fb3, xd);
+            }
         }
         #pragma unroll
         for (int tb = 0; tb < TILES_B; ++tb) {
-            sm[warp][g][t * 2 + 0] = du0[tb];
-            sm[warp][g][t * 2 + 1] = du1[tb];
-            sm[warp][g + 8][t * 2 + 0] = du2[tb];
-            sm[warp][g + 8][t * 2 + 1] = du3[tb];
+            sm[warp][g][t * 2 + 0] = d0[tb];
+            sm[warp][g][t * 2 + 1] = d1[tb];
+            sm[warp][g + 8][t * 2 + 0] = d2[tb];
+            sm[warp][g + 8][t * 2 + 1] = d3[tb];
+            sm[warp][g + 16][t * 2 + 0] = e0[tb];
+            sm[warp][g + 16][t * 2 + 1] = e1[tb];
+            sm[warp][g + 24][t * 2 + 0] = e2[tb];
+            sm[warp][g + 24][t * 2 + 1] = e3[tb];
             __syncthreads();
             int bg = tb * 8 + b_loc;
-            if (bg < B && out_row < N) {
-                float uv = (sm[0][r_loc][b_loc] + sm[1][r_loc][b_loc] + sm[2][r_loc][b_loc] + sm[3][r_loc][b_loc]) * wu_gscale;
-                out_h[(size_t)bg * N + out_row] = __float2half(sm_sg[r_loc][bg] * uv);
+            if (bg < B) {
+                #pragma unroll
+                for (int hr = 0; hr < 2; ++hr) {
+                    int rl = r_loc + hr * 16;
+                    if (rowo[hr] < N) {
+                        float uv = (sm[0][rl][b_loc] + sm[1][rl][b_loc] + sm[2][rl][b_loc] + sm[3][rl][b_loc]) * wu_gscale;
+                        out_h[(size_t)bg * N + rowo[hr]] = __float2half(sm_sg[rl][bg] * uv);
+                    }
+                }
             }
             __syncthreads();
         }
@@ -2249,7 +2375,7 @@ void le5090_launch_linear_h(
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
     if (B > 8 && B <= 32) {
-        int grid_tc = (w->rows + 15) / 16;
+        int grid_tc = (w->rows + 31) / 32;   // wide kernels cover 32 output rows per block
         if (w->kind == llm5090::WeightKind::NVFP4) {
             if (B <= 16) {
                 llm5090::launch_pdl(llm5090::linear_nvfp4_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
@@ -2385,11 +2511,12 @@ void le5090_launch_fused_gate_up_swiglu(
         return;
     }
     if (B > 8 && B <= 32) {
+        int grid_wide = (w_gate->rows + 31) / 32;   // wide gate/up kernel: 32 rows per block
         if (B <= 16) {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
+            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_wide), 128, s,
                 gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
         } else {
-            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>, dim3(grid_tc), 128, s,
+            llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>, dim3(grid_wide), 128, s,
                 gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
         }
         return;

@@ -155,6 +155,19 @@ __device__ __forceinline__ void cvt_e2m1x8_to_half2x4(
 #endif
 }
 
+// Packed mma.m16n8k16 A-fragment for one 8-k step (rows g / g+8, lane-permuted k slots):
+// a* = row g, b* = row g+8; mma_pack8 consumes (a0,b0,a1,b1) then (a2,b2,a3,b3).
+struct Packed8 {
+    uint32_t a0, b0, a1, b1, a2, b2, a3, b3;
+};
+
+// One 16-k mma step: rows g / g+8 × 8 batch columns, from a Packed8 fragment and 8 activations.
+__device__ __forceinline__ void mma_pack8(float& d0, float& d1, float& d2, float& d3,
+                                          const Packed8& f, uint4 xq) {
+    mma_m16n8k16_f32_f16(d0, d1, d2, d3, f.a0, f.b0, f.a1, f.b1, xq.x, xq.y, d0, d1, d2, d3);
+    mma_m16n8k16_f32_f16(d0, d1, d2, d3, f.a2, f.b2, f.a3, f.b3, xq.z, xq.w, d0, d1, d2, d3);
+}
+
 __device__ __forceinline__ __half2 cvt_e4m3x2_to_half2(uint16_t packed) {
     uint32_t out;
 #if __CUDA_ARCH__ >= 890
@@ -172,6 +185,40 @@ __device__ __forceinline__ float cvt_e4m3_to_float(uint8_t code) {
     __nv_fp8_e4m3 v;
     v.__x = code;
     return static_cast<float>(v);
+}
+
+// Dequantize 8+8 NVFP4 weights (one uint32 = 8 weights per row) with the block scale applied.
+__device__ __forceinline__ Packed8 nvfp4_pack8(uint32_t w0, uint32_t w1, __half2 sc0, __half2 sc1) {
+    __half2 a0, a1, a2, a3, b0, b1, b2, b3;
+    cvt_e2m1x8_to_half2x4(w0, a0, a1, a2, a3);
+    cvt_e2m1x8_to_half2x4(w1, b0, b1, b2, b3);
+    a0 = __hmul2(a0, sc0); a1 = __hmul2(a1, sc0); a2 = __hmul2(a2, sc0); a3 = __hmul2(a3, sc0);
+    b0 = __hmul2(b0, sc1); b1 = __hmul2(b1, sc1); b2 = __hmul2(b2, sc1); b3 = __hmul2(b3, sc1);
+    Packed8 f;
+    f.a0 = *reinterpret_cast<uint32_t*>(&a0); f.b0 = *reinterpret_cast<uint32_t*>(&b0);
+    f.a1 = *reinterpret_cast<uint32_t*>(&a1); f.b1 = *reinterpret_cast<uint32_t*>(&b1);
+    f.a2 = *reinterpret_cast<uint32_t*>(&a2); f.b2 = *reinterpret_cast<uint32_t*>(&b2);
+    f.a3 = *reinterpret_cast<uint32_t*>(&a3); f.b3 = *reinterpret_cast<uint32_t*>(&b3);
+    return f;
+}
+
+// FP8 E4M3 equivalent: 4+4 weights per row (row scale is applied by the caller).
+__device__ __forceinline__ Packed8 fp8_pack8(uint32_t w0_lo, uint32_t w0_hi,
+                                             uint32_t w1_lo, uint32_t w1_hi) {
+    __half2 a0 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_lo & 0xFFFFu));
+    __half2 a1 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_lo >> 16));
+    __half2 a2 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_hi & 0xFFFFu));
+    __half2 a3 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w0_hi >> 16));
+    __half2 b0 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_lo & 0xFFFFu));
+    __half2 b1 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_lo >> 16));
+    __half2 b2 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_hi & 0xFFFFu));
+    __half2 b3 = cvt_e4m3x2_to_half2(static_cast<uint16_t>(w1_hi >> 16));
+    Packed8 f;
+    f.a0 = *reinterpret_cast<uint32_t*>(&a0); f.b0 = *reinterpret_cast<uint32_t*>(&b0);
+    f.a1 = *reinterpret_cast<uint32_t*>(&a1); f.b1 = *reinterpret_cast<uint32_t*>(&b1);
+    f.a2 = *reinterpret_cast<uint32_t*>(&a2); f.b2 = *reinterpret_cast<uint32_t*>(&b2);
+    f.a3 = *reinterpret_cast<uint32_t*>(&a3); f.b3 = *reinterpret_cast<uint32_t*>(&b3);
+    return f;
 }
 
 __device__ __forceinline__ uint8_t float_to_e4m3(float x) {
