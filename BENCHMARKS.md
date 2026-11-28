@@ -304,6 +304,52 @@ Decode at context: `10.3K` `86.0 tok/s`, `19.3K` `93.4–95.0`, `38.6K` `82.6–
 
 ---
 
+### 1.16 Wave 22 — Tiny bf16 GEMV (`in_proj_a/b`): Give the Reduction More Warps
+
+`q38_bf16_linear_h_kernel` computes the two GDN input projections (`[48, 5120]`, bf16) once per
+layer, i.e. 96 launches per copy pass. It carried **0.26 % of the pass's weight bytes but 10 % of its
+time**: CUPTI showed `30.7 µs` per call (`2.84 ms/pass`) at ~16 GB/s effective bandwidth.
+
+The cause is the launch geometry, not the arithmetic: `48 × 5120 × 32` is M,N-small / K-large, so the
+old mapping (one warp per row, 8-token inner loop, grid `(N/4, B/8)`) exposed only **192 warps** for
+the whole GPU — 1.1 per SM. This is the textbook case CUTLASS documents for exactly these shapes
+("if both M and N are small while K is large ... fail to make full use of all multiprocessors",
+[Efficient GEMM in CUDA](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)),
+and the same conclusion as NVIDIA's analysis guidance (a memory-bound kernel needs ~100
+independent line requests per SM; with too few threads the fix is *more parallelism*,
+[GTC: GPU Performance Analysis and Optimization](https://developer.download.nvidia.com/GTC/PDF/GTC2012/PresentationPDF/S0514-GTC2012-GPU-Performance-Analysis.pdf)).
+Modular's GEMV kernel documents the same failure mode for row-per-warp layouts and notes that a
+variant which preserves the lane/vector layout and reduction order stays **bit-identical**
+([gemv.mojo](https://github.com/modular/modular/blob/main/max/kernels/src/linalg/gemv.mojo)).
+
+Partitioning the **token** axis (instead of K) raises the warp count without touching any dot
+product: one warp per `(row, token)`, grid `(N, ceil(B/4))` → **1,536 warps**, with the same
+lane-strided `k` loop and the same `warp_sum`. The four warps of a block share one weight row via L1.
+
+| | Before | After |
+| :--- | ---: | ---: |
+| warps per launch | `192` | `1,536` |
+| kernel time per call | `30.7 µs` | **`7.45 µs`** |
+| CUPTI per pass | `2.84 ms` | **`0.48 ms`** |
+| bit-identical? | — | **yes** (`bitdiff 0/1536` over 1,536 outputs, 48 layers × 32 tokens) |
+
+Live HTTP (5 runs each, greedy, thinking off, resident Qwen3.8-27B NVFP4 / Q4):
+
+| Task | Wave 21 | **Wave 22** | vs `7d5affa` |
+| :--- | ---: | ---: | ---: |
+| `edit_code` | `1,048.0 tok/s` | **`1,163.3` (`1,121.3–1,205.0`)** | `+18.5 %` |
+| `edit_jsonl` | `1,086.2 tok/s` | **`1,215.7` (`1,155.5–1,255.8`)** | `+20.8 %` |
+| Natural `T=0` 256 tok `effort=medium` (B≤8 path) | `164.0–165.8` | `173.0–173.3 tok/s` | `+5 %` |
+| Answer | `exact 5/5` | **`exact 5/5`** | — |
+
+Note on attribution: the wall-clock gain (`~+11 %`) exceeds the CUPTI kernel delta (`−2.36 ms`,
+`−8.4 %`) because this kernel issues no `griddepcontrol.wait/trigger`, so each of its 96 launches is
+a hard serialization point in the copy pass — its *wall* cost was larger than its measured duration.
+Per-item accounting for kernels without PDL therefore has to come from end-to-end A/B, not CUPTI
+alone.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
@@ -385,6 +431,7 @@ Every major optimization committed to `main`, with its exact engineering mechani
 - **Wave 19 (M5)**: Qwen3.8 full-attention prefill rewritten as Blackwell `mma.m16n8k16` flash attention (`q38_full_attn_prefill_tc_kernel`) — the 16 full-attention layers alone had accounted for `5.6 s` of an `8.0 s` 19.3K prefill at scalar FP32 rates. Live HTTP: `19,284` tok prefill **`8,035 → 4,617 ms` (`2,402 → 4,177 tok/s`, `1.74×`)** and `5,213` tok **`1,307 → 950 ms` (`+38%`)**, needle `7391` **2/2 PASS**, decode unchanged (see §1.11).
 - **Wave 19 (M5)**: `q38_full_attn_prefill_tc_kernel` — Blackwell `mma.m16n8k16` FP16/FP32-accumulate flash-attention prefill for Qwen3.8's 16 full-attention layers (tile-level online softmax, 4-warp 64-dim slices, smem K/V staging) replacing the scalar-FP32 per-token kernel that was 72% of a 19.3K prefill → **19.3K prefill `8,422 → 4,617 ms` (`2,290 → 4,177 tok/s`, −45%)** and **5.2K `1,306.7 → 950 ms` (`3,973 → 5,489 tok/s`)**, Needle 2/2 (see §1.11).
 - **Wave 21**: wide `B=9..32` GEMV kernels (`linear_nvfp4_tc_wide`, `linear_fp8_tc_wide`, `fused_nvfp4_gate_up_swiglu_tc_wide`) rebuilt as **32 rows/block with two row groups per warp**, so one `x` fragment serves 32 rows instead of 16 — the same kernel was at `455 GB/s` against a `1,711 GB/s` streaming ceiling purely from re-reading activations (bit-identical results, verified byte-for-byte) → wide GEMV **`2.60 → 0.97 ms` (`2.69×`)**, live `edit_code` **`981.6 → 1,048.0 tok/s` (+6.8%)**, `edit_jsonl` **`1,006.4 → 1,086.2 tok/s` (+7.9%)**, exact **5/5** (see §1.14).
+- **Wave 22**: the GDN `in_proj_a/b` bf16 GEMV (`[48, 5120]`, 96 launches/pass) exposed only 192 warps, so it ran at `~16 GB/s` — 0.26% of the pass's bytes taking 10% of its time. Partitioning the **token** axis (one warp per `(row, token)`, grid `(N, ceil(B/4))`, same lane-strided k and `warp_sum`) gives 1,536 warps with **bit-identical** results → `30.7 → 7.45 µs/call`, `2.84 → 0.48 ms/pass`, live `edit_code` **`1,048.0 → 1,163.3 tok/s` (+11.0%)**, `edit_jsonl` **`1,086.2 → 1,215.7 (+11.9%)`**, natural `B≤8` **`165 → 173 tok/s`**, exact **5/5** (see §1.16).
 
 ---
 

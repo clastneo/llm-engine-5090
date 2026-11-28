@@ -2311,7 +2311,15 @@ q38_gdn_replay_rec_all48_kernel(
 }
 
 // Vectorized Tiled BF16 GEMM on FP16 input (used for in_proj_a, in_proj_b [48, 5120])
-// Loads 8 BF16 weights once via uint4 and reuses across up to 8 tokens (8x less weight HBM on prefill!)
+//
+// 48 rows x 32 tokens is M,N-small / K-large, so threadblocks -- not bandwidth -- were the limit:
+// the previous mapping (one warp per row, 8-token inner loop, grid (N/4, B/8)) exposed only 192
+// warps, so each GEMV ran at ~30 us for 0.5 MB of weights. CUTLASS's guidance for exactly this
+// shape (Efficient GEMM in CUDA: "if both M and N are small while K is large ... fail to make full
+// use of all multiprocessors") is to partition the reduction across more warps; partitioning the
+// token axis keeps the per-dot reduction order untouched, so this mapping is bit-identical.
+// One warp per (row, token): grid (N, ceil(B/4)) -> 1536 warps, and the 4 warps of a block share
+// one weight row (L1). Lane-strided k and warp_sum are unchanged.
 __global__ void __launch_bounds__(128)
 q38_bf16_linear_h_kernel(
     const __nv_bfloat16* __restrict__ w,
@@ -2320,32 +2328,27 @@ q38_bf16_linear_h_kernel(
     int N, int K, int B) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + warp;
-    int b0 = blockIdx.y * 8;
-    if (row >= N || b0 >= B) return;
-    int n_tok = min(8, B - b0);
+    int row = blockIdx.x;
+    int tok = blockIdx.y * 4 + warp;
+    if (row >= N || tok >= B) return;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * K);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint4* xr = reinterpret_cast<const uint4*>(x_h + (size_t)tok * K);
+    float acc = 0.f;
     int k_vec = K >> 3;
     for (int blk = lane; blk < k_vec; blk += 32) {
         uint4 w8 = __ldg(wr + blk);
         const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
         float2 w0 = __bfloat1622float2(wb[0]), w1 = __bfloat1622float2(wb[1]);
         float2 w2 = __bfloat1622float2(wb[2]), w3 = __bfloat1622float2(wb[3]);
-        int koff = blk << 3;
-        for (int t = 0; t < n_tok; ++t) {
-            uint4 x8 = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)(b0 + t) * K + koff));
-            const __half2* xb = reinterpret_cast<const __half2*>(&x8);
-            float2 x0 = __half22float2(xb[0]), x1 = __half22float2(xb[1]);
-            float2 x2 = __half22float2(xb[2]), x3 = __half22float2(xb[3]);
-            acc[t] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
-                     fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, acc[t]))))))));
-        }
+        uint4 x8 = __ldg(xr + blk);
+        const __half2* xb = reinterpret_cast<const __half2*>(&x8);
+        float2 x0 = __half22float2(xb[0]), x1 = __half22float2(xb[1]);
+        float2 x2 = __half22float2(xb[2]), x3 = __half22float2(xb[3]);
+        acc = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
+              fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, acc))))))));
     }
-    for (int t = 0; t < n_tok; ++t) {
-        float v = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t)(b0 + t) * N + row] = v;
-    }
+    float v = warp_sum(acc);
+    if (lane == 0) y[(size_t)tok * N + row] = v;
 }
 
 __global__ void q38_mtp_prep_step_kernel(
@@ -2377,7 +2380,7 @@ extern "C" {
 
 void qwen38_bf16_linear_h(
     const void* w, const void* x_h, float* y, int32_t N, int32_t K, int32_t B, void* stream) {
-    dim3 grid((N + 3) / 4, (B + 7) / 8);
+    dim3 grid(N, (B + 3) / 4);   // one warp per (row, token); see q38_bf16_linear_h_kernel
     llm5090::q38_bf16_linear_h_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(w), static_cast<const __half*>(x_h), y, N, K, B);
 }
