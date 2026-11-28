@@ -539,6 +539,39 @@ warning count `0`, short-prompt prefill `21–27 ms`, edit bench `1,165.0 / 1,20
 
 ---
 
+### 1.22 Rejected — 64 Rows per Block for the NVFP4 Wide GEMV
+
+§1.20 predicted that activation traffic bounds the `5120 × 17408` NVFP4 shape (x = 178 MB against
+44.6 MB of weights per pass) and that halving it — two row groups of four warps per block, 256
+threads, 64 rows — would cut `61.5 µs` to about `40 µs`. Implemented and measured in-engine
+(`LE5090_WIDE_ROWS=64`, results bit-identical to the 32-row kernel over 8 shapes including an odd
+`N = 5124`):
+
+| | 32 rows/block (shipped) | 64 rows/block |
+| :--- | ---: | ---: |
+| NVFP4 wide, CUPTI per call | `61.4–64.5 µs` (160 blocks) | **`87.4–90.7 µs`** (80 blocks) |
+| CLI decode, 3 runs each | `1,200.8 / 1,250.3 / 1,254.7 tok/s` | `1,163.2 / 1,122.9 / 1,164.9` |
+
+**Verdict: +40 % slower per call, reverted.** The prediction was wrong, and the reason falsifies the
+hypothesis it rested on:
+
+- Halving the block count halves the number of SMs doing work (`N/64 = 80` blocks on a 170-SM
+  device), and that costs far more than the saved activation traffic. So x traffic is *not* the
+  binding term for this shape.
+- But the opposite direction does not help either: 16 rows/block (320 blocks, 2× the blocks and 2×
+  the x traffic) measured **neutral** (§1.17). Together the two experiments bracket the shipped
+  32-row point as the local optimum and rule out both "fewer blocks, less x" and "more blocks,
+  more x" as levers.
+
+What remains unexplained is why `5120 × 17408` sits at `725 GB/s` while the FP8 shapes with a
+similar block count reach `1,380–1,400 GB/s`. The remaining candidates are DRAM page behaviour
+(row stride `8704 B` at `K = 17408`, i.e. each warp's eight rows land in eight different pages,
+versus `2560 B` at `K = 5120`) and the 4-bit weight stream's own access granularity. Separating
+those needs a controlled microbenchmark that varies only the row stride (padding) at a fixed byte
+count — not another kernel variant. No further blind retiling until that is measured.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
