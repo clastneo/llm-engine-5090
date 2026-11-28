@@ -830,6 +830,222 @@ q38_full_attn_prefill_tiled_kernel(
 }
 
 // ============================================================================
+// 8c. Blackwell TC Flash-Decoding stage 1 (wide copy path, B = 9..32)
+//     Output contract identical to q38_full_attn_decode_stage1_kernel: FA
+//     partials (unnormalized acc, m, l) per KV split in [B,24,KV_SPLIT_K,258].
+//     QK^T / P@V on Tensor Cores with tile-level online softmax; the KV range is
+//     split across blockIdx.z so wide copy passes get parallelism at long ctx.
+//     grid = dim3(NUM_HEADS, ceil(B/16), KV_SPLIT_K), block = 128 (4 warps)
+// ============================================================================
+template <int KV_FMT>
+__global__ void __launch_bounds__(128)
+q38_full_attn_decode_tc_kernel(
+    const float* __restrict__ q_in,   // [B, 24, 256]
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale,
+    const __half* __restrict__ v_scale,
+    float* __restrict__ split_buf,    // [B, 24, KV_SPLIT_K, HEAD_DIM + 2]
+    int B, const int32_t* __restrict__ d_pos) {
+    constexpr int TQ = 16;
+    constexpr int TK = 16;
+    constexpr int DIM = HEAD_DIM;
+
+    const int h = blockIdx.x;
+    const int b0 = blockIdx.y * TQ;
+    const int sp = blockIdx.z;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int kvh = h / GQA_RATIO;
+    const int m = lane >> 2, kk = (lane & 3) * 2;
+    const int nq = min(TQ, B - b0);
+    const int base_pos = *d_pos;
+    const int seq_max = base_pos + B;
+    const int chunk = (seq_max + KV_SPLIT_K - 1) / KV_SPLIT_K;
+    const int t0 = sp * chunk;
+    const int t1 = min(seq_max, t0 + chunk);
+
+    const int srow = w * 4 + (lane >> 3);
+    const int scol = (lane & 7) * 2;
+    float m_row = -1e30f, l_row = 0.0f;
+
+    if (t0 >= t1) {  // empty split: mark l = 0 so stage 2 skips it
+        if (tid == 0) {
+            for (int r = 0; r < nq; ++r) {
+                float* dst = split_buf + (((size_t)(b0 + r) * NUM_HEADS + h) * KV_SPLIT_K + sp) * (DIM + 2);
+                dst[DIM] = -1e30f;
+                dst[DIM + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    uint32_t qa[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int dbase = w * 64 + ks * 16;
+        __half2 lo0 = __floats2half2_rn(0.f, 0.f), hi0 = lo0, lo1 = lo0, hi1 = lo0;
+        if (m < nq) {
+            const float* p = q_in + ((size_t)(b0 + m) * NUM_HEADS + h) * DIM + dbase;
+            lo0 = __floats2half2_rn(p[kk] * INV_SQRT_HEAD_DIM, p[kk + 1] * INV_SQRT_HEAD_DIM);
+            hi0 = __floats2half2_rn(p[kk + 8] * INV_SQRT_HEAD_DIM, p[kk + 9] * INV_SQRT_HEAD_DIM);
+        }
+        if (m + 8 < nq) {
+            const float* p = q_in + ((size_t)(b0 + m + 8) * NUM_HEADS + h) * DIM + dbase;
+            lo1 = __floats2half2_rn(p[kk] * INV_SQRT_HEAD_DIM, p[kk + 1] * INV_SQRT_HEAD_DIM);
+            hi1 = __floats2half2_rn(p[kk + 8] * INV_SQRT_HEAD_DIM, p[kk + 9] * INV_SQRT_HEAD_DIM);
+        }
+        qa[ks][0] = *reinterpret_cast<uint32_t*>(&lo0);
+        qa[ks][1] = *reinterpret_cast<uint32_t*>(&lo1);
+        qa[ks][2] = *reinterpret_cast<uint32_t*>(&hi0);
+        qa[ks][3] = *reinterpret_cast<uint32_t*>(&hi1);
+    }
+
+    __shared__ __half sm_k[TK][DIM + 8];
+    __shared__ __half sm_vt[DIM][TK];
+    __shared__ float sm_s[4][TQ][TK];
+    __shared__ __half sm_p[TQ][TK];
+    __shared__ float sm_alpha[TQ];
+
+    float acc[8][4];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    const int ta0 = t0 & ~(TK - 1);
+    for (int tcur = ta0; tcur < t1; tcur += TK) {
+        __syncthreads();
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) {
+            const int tok = tcur + w * 4 + tt;
+            const bool ok = (tok < t1) && (tok >= t0);
+            float kv[8], vv[8];
+            if (ok) {
+                load_kv_head_8<KV_FMT>(k_cache, k_scale, tok, kvh, lane, kv);
+                load_kv_head_8<KV_FMT>(v_cache, v_scale, tok, kvh, lane, vv);
+            }
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                sm_k[tok - tcur][g * 32 + lane] = __float2half(ok ? kv[g] : 0.0f);
+                sm_vt[g * 32 + lane][tok - tcur] = __float2half(ok ? vv[g] : 0.0f);
+            }
+        }
+        __syncthreads();
+
+        float cq[2][4];
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) { cq[nt][0] = 0.f; cq[nt][1] = 0.f; cq[nt][2] = 0.f; cq[nt][3] = 0.f; }
+        {
+            const int n_in8 = lane >> 2, k0 = (lane & 3) * 2;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int koff = w * 64 + ks * 16 + k0;
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int tk = nt * 8 + n_in8;
+                    __half2 b0h = *reinterpret_cast<const __half2*>(&sm_k[tk][koff]);
+                    __half2 b1h = *reinterpret_cast<const __half2*>(&sm_k[tk][koff + 8]);
+                    mma_m16n8k16_f32_f16(cq[nt][0], cq[nt][1], cq[nt][2], cq[nt][3],
+                        qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+                        *reinterpret_cast<uint32_t*>(&b0h), *reinterpret_cast<uint32_t*>(&b1h),
+                        cq[nt][0], cq[nt][1], cq[nt][2], cq[nt][3]);
+                }
+            }
+        }
+        {
+            const int mm = lane >> 2, n0 = (lane & 3) * 2;
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int col = nt * 8 + n0;
+                sm_s[w][mm][col] = cq[nt][0];
+                sm_s[w][mm][col + 1] = cq[nt][1];
+                sm_s[w][mm + 8][col] = cq[nt][2];
+                sm_s[w][mm + 8][col + 1] = cq[nt][3];
+            }
+        }
+        __syncthreads();
+
+        {
+            const int row = srow, col = scol;
+            const int pos_row = base_pos + b0 + row;
+            float s0 = sm_s[0][row][col] + sm_s[1][row][col] + sm_s[2][row][col] + sm_s[3][row][col];
+            float s1 = sm_s[0][row][col + 1] + sm_s[1][row][col + 1] + sm_s[2][row][col + 1] + sm_s[3][row][col + 1];
+            const int tok0 = tcur + col, tok1v = tcur + col + 1;
+            const bool ok0 = (row < nq) && (tok0 >= t0) && (tok0 <= pos_row);
+            const bool ok1 = (row < nq) && (tok1v >= t0) && (tok1v <= pos_row);
+            if (!ok0) s0 = -1e30f;
+            if (!ok1) s1 = -1e30f;
+            float mx = fmaxf(s0, s1);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+            const float m_new = fmaxf(m_row, mx);
+            const float alpha = (m_row <= -1e29f) ? 0.0f : expf(m_row - m_new);
+            const float p0 = ok0 ? expf(s0 - m_new) : 0.0f;
+            const float p1 = ok1 ? expf(s1 - m_new) : 0.0f;
+            float rs = p0 + p1;
+            rs += __shfl_xor_sync(0xffffffffu, rs, 1);
+            rs += __shfl_xor_sync(0xffffffffu, rs, 2);
+            rs += __shfl_xor_sync(0xffffffffu, rs, 4);
+            l_row = l_row * alpha + rs;
+            m_row = m_new;
+            sm_p[row][col] = __float2half(p0);
+            sm_p[row][col + 1] = __float2half(p1);
+            if ((lane & 7) == 0) sm_alpha[row] = alpha;
+        }
+        __syncthreads();
+
+        {
+            const int mm = lane >> 2, k0 = (lane & 3) * 2;
+            const float a_lo = sm_alpha[mm], a_hi = sm_alpha[mm + 8];
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                acc[nt][0] *= a_lo; acc[nt][1] *= a_lo;
+                acc[nt][2] *= a_hi; acc[nt][3] *= a_hi;
+            }
+            const __half2 pa0 = *reinterpret_cast<const __half2*>(&sm_p[mm][k0]);
+            const __half2 pa1 = *reinterpret_cast<const __half2*>(&sm_p[mm + 8][k0]);
+            const __half2 pa2 = *reinterpret_cast<const __half2*>(&sm_p[mm][k0 + 8]);
+            const __half2 pa3 = *reinterpret_cast<const __half2*>(&sm_p[mm + 8][k0 + 8]);
+            const int n_dim = lane >> 2;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dim = w * 64 + nt * 8 + n_dim;
+                const __half2 vb0 = *reinterpret_cast<const __half2*>(&sm_vt[dim][k0]);
+                const __half2 vb1 = *reinterpret_cast<const __half2*>(&sm_vt[dim][k0 + 8]);
+                mma_m16n8k16_f32_f16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                    *reinterpret_cast<const uint32_t*>(&pa0), *reinterpret_cast<const uint32_t*>(&pa1),
+                    *reinterpret_cast<const uint32_t*>(&pa2), *reinterpret_cast<const uint32_t*>(&pa3),
+                    *reinterpret_cast<const uint32_t*>(&vb0), *reinterpret_cast<const uint32_t*>(&vb1),
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+            }
+        }
+    }
+
+    // FA partials -> split buffer
+    {
+        const int mm = lane >> 2, n0 = (lane & 3) * 2;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = r ? (mm + 8) : mm;
+            if (row >= nq) continue;
+            float* dst = split_buf + (((size_t)(b0 + row) * NUM_HEADS + h) * KV_SPLIT_K + sp) * (DIM + 2);
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dim = w * 64 + nt * 8 + n0;
+                dst[dim] = acc[nt][r * 2 + 0];
+                dst[dim + 1] = acc[nt][r * 2 + 1];
+            }
+        }
+        if ((lane & 7) == 0 && srow < nq) {
+            float* dst = split_buf + (((size_t)(b0 + srow) * NUM_HEADS + h) * KV_SPLIT_K + sp) * (DIM + 2);
+            dst[DIM] = m_row;
+            dst[DIM + 1] = l_row;
+        }
+    }
+}
+
+// ============================================================================
 // 8b. Blackwell TC Flash-Attention Prefill (v2): mma.m16n8k16 FP16 + FP32 acc.
 //     grid = dim3(NUM_HEADS, ceil(B/TILE_Q)), block = 128 (4 warps).
 //     TILE_Q = 16 queries/block, TILE_KV = 16 tokens/iter.
@@ -2311,6 +2527,25 @@ void qwen38_full_attn_decode(
     int32_t kv_fmt, float* split_buf, void* out_h,
     int32_t B, const int32_t* d_pos, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (B >= 9 && B <= 32) {
+        // Wide copy path: TC flash-decoding stage 1 (partials per KV split),
+        // same split-buffer layout as the scalar stage 1 -> stage 2 unchanged.
+        dim3 g1tc(llm5090::NUM_HEADS, (B + 15) / 16, llm5090::KV_SPLIT_K);
+        if (kv_fmt == 1) {
+            llm5090::q38_full_attn_decode_tc_kernel<1><<<g1tc, 128, 0, s>>>(
+                q_in, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale), split_buf, B, d_pos);
+        } else if (kv_fmt == 2) {
+            llm5090::q38_full_attn_decode_tc_kernel<2><<<g1tc, 128, 0, s>>>(
+                q_in, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale), split_buf, B, d_pos);
+        } else {
+            llm5090::q38_full_attn_decode_tc_kernel<0><<<g1tc, 128, 0, s>>>(
+                q_in, k_cache, v_cache, static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale), split_buf, B, d_pos);
+        }
+        dim3 g2tc(llm5090::NUM_HEADS, B);
+        llm5090::q38_full_attn_decode_stage2_kernel<<<g2tc, 256, 0, s>>>(
+            split_buf, qg, static_cast<__half*>(out_h));
+        return;
+    }
     dim3 g1(llm5090::NUM_KV_HEADS * llm5090::KV_SPLIT_K, B);
     if (kv_fmt == 1) {
         llm5090::q38_full_attn_decode_stage1_kernel<1><<<g1, 192, 0, s>>>(

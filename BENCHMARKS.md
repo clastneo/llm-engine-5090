@@ -172,6 +172,25 @@ To reach YASAKANI-level edit throughput the copy verify needs a *wide GEMM that 
 numerics* (extend the fused TC kernels to 16/32/64 rows per weight tile, or a graphed `cublasLt` block-scaled verify for 33–65 rows),
 plus their pattern-edit copy (learned repeated replacement) for rename-style edits.
 
+### 1.13 Wave 20 — TC Flash-Decoding for Wide Copy Passes (B = 9..32)
+
+Measured with `nsys` (graphs off): a copy pass at `B = 32` spent **12.3 ms of ~38 ms (33%)** in
+`q38_full_attn_decode_stage1_kernel` — `0.72 ms/layer`, **29× the `B = 8` cost** for only 4× the rows (scalar per-token dots over the
+full context, one row per block).
+
+New `q38_full_attn_decode_tc_kernel<KV_FMT>`: flash-decoding stage 1 on `mma.m16n8k16` with the KV range split across `blockIdx.z`
+(`KV_SPLIT_K = 64`), tile-level online softmax, causal + range masking, and the FA partials `(acc, m, l)` written in the existing
+`[B, 24, KV_SPLIT_K, 258]` layout so the stage-2 reduce kernel is unchanged. `B ≤ 8` (normal decode) keeps the old scalar stage 1, so
+everyday decoding numerics are untouched.
+
+| Task (5 runs each, live `:8765`, greedy, thinking off) | Before | **After (mean / min–max)** | Answer |
+| :--- | ---: | ---: | :--- |
+| `edit_code` (YASAKANI bench, 4,769 → 4,708 tok) | `673.7 tok/s` | **`981.6 tok/s` (`958.8–994.5`)** | **exact 5/5** |
+| `edit_jsonl` (2,927 → 2,854 tok) | `790.1 tok/s` | **`1,006.4 tok/s` (`981.7–1,016.6`)** | **exact 5/5** |
+| Natural `T=0`, 256 tok (B≤8 path) | `~155 tok/s` | `166.5–169.7 tok/s` (unchanged kernel) | — |
+| 19.3K prefill (unchanged kernel) | `4,617 ms` | `4,961 ms` (warm-clock variance) | — |
+
+
 
 
 ---
