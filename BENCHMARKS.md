@@ -152,11 +152,15 @@ YASAKANI (Apache-2.0, Windows-native, [yasakani-dev/yasakani](https://github.com
 prompts (`bench/20261103/prompts/cases.json`). Both edit tasks were replayed here through the live `:8765` router with the same
 conditions (greedy, thinking off / `effort=none`, one request at a time, streaming) so the numbers are directly comparable:
 
-| Task (prompt → output tokens) | YASAKANI quality model (published) | **This engine (qwen3.8-27b NVFP4 + DFlash2)** | Output parity |
+| Task (prompt → output tokens) | YASAKANI quality model (published) | **This engine (qwen3.8-27b NVFP4 + DFlash2)** | Answer vs. the case's `expected` text |
 | :--- | ---: | ---: | :--- |
-| `edit_code` (4,769 → 4,708) rename `margin`→`common_margin` in `textwrap.dedent` | `1,926–2,008 tok/s` | **`630–650 tok/s`** (`28.7 tok/step`) | **exact** (identical text) |
-| `edit_jsonl` (2,927 → 2,854) change one record of 60 lines | `2,008–2,074 tok/s` | **`745–758 tok/s`** (`28.7 tok/step`) | **exact** |
+| `edit_code` (4,769 → 4,708) rename `margin`→`common_margin` in `textwrap.dedent` | `1,926–2,008 tok/s` | **`630–650 tok/s`** (`28.7 tok/step`) | **byte-exact match** |
+| `edit_jsonl` (2,927 → 2,854) change one record of 60 lines | `2,008–2,074 tok/s` | **`745–758 tok/s`** (`28.7 tok/step`) | **byte-exact match** |
 | Prompt reading (prefill), 4.8K | `~5,153 tok/s` @8K | **`4,657 tok/s`** | — |
+
+The answer column compares the engine's final text with the `expected` string stored in YASAKANI's benchmark case file — the same
+field their own client (`custom_bench.py`, `exact`/`similarity`) scores against. It is **not** a token-id or runtime-output diff
+against YASAKANI itself: tokenizers and numerics differ between the engines, so only the produced text is comparable.
 
 Diagnosis (measured, `nsys` + per-pass timing): the copy pass accepts `28.7 tok/step`, but one pass costs **~45 ms** instead of the
 ~11 ms weight-traffic floor. At `B ≤ 32` the linear layers use the small-batch GEMV/wide kernels, which re-read the NVFP4 weights
