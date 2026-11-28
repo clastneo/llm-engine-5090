@@ -2335,7 +2335,8 @@ void qwen38_full_attn_prefill(
     int32_t B, const int32_t* d_pos, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (B >= 32) {
-        // TC flash-attention path: ~8-16x faster than the scalar tiled kernel
+        // TC flash-attention path: ~2.2-2.5x faster attention than the scalar
+        // tiled kernel (measured 19.3K prefill 8.0s -> 4.6s end-to-end, 1.74x)
         dim3 grid_tc(llm5090::NUM_HEADS, (B + 15) / 16);
         if (kv_fmt == 1) {
             llm5090::q38_full_attn_prefill_tc_kernel<1><<<grid_tc, 128, 0, s>>>(
