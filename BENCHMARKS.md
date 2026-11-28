@@ -146,6 +146,29 @@ CLI `generate` sweep (same warm-clock protocol): 3.5K `959 ms`, 6.7K `1,643 ms` 
 
 Note: the RTX 5090 parks at `~645 MHz` SM after a few idle minutes under WSL2; the first prefill after idle runs ~5× slower at those clocks. All numbers above are warm (second rep) measurements.
 
+### 1.12 Cross-Engine Check — YASAKANI's Published Edit Benchmarks on This Engine
+
+YASAKANI (Apache-2.0, Windows-native, [yasakani-dev/yasakani](https://github.com/yasakani-dev/yasakani)) publishes its benchmark
+prompts (`bench/20261103/prompts/cases.json`). Both edit tasks were replayed here through the live `:8765` router with the same
+conditions (greedy, thinking off / `effort=none`, one request at a time, streaming) so the numbers are directly comparable:
+
+| Task (prompt → output tokens) | YASAKANI quality model (published) | **This engine (qwen3.8-27b NVFP4 + DFlash2)** | Output parity |
+| :--- | ---: | ---: | :--- |
+| `edit_code` (4,769 → 4,708) rename `margin`→`common_margin` in `textwrap.dedent` | `1,926–2,008 tok/s` | **`630–650 tok/s`** (`28.7 tok/step`) | **exact** (identical text) |
+| `edit_jsonl` (2,927 → 2,854) change one record of 60 lines | `2,008–2,074 tok/s` | **`745–758 tok/s`** (`28.7 tok/step`) | **exact** |
+| Prompt reading (prefill), 4.8K | `~5,153 tok/s` @8K | **`4,657 tok/s`** | — |
+
+Diagnosis (measured, `nsys` + per-pass timing): the copy pass accepts `28.7 tok/step`, but one pass costs **~45 ms** instead of the
+~11 ms weight-traffic floor. At `B ≤ 32` the linear layers use the small-batch GEMV/wide kernels, which re-read the NVFP4 weights
+every 4–8 rows (≈4–8× the 16.8 GB/token traffic). Raising the copy width to 64 (`spec_max_batch = 65`) routes the verify through the
+`cublasLt` prefill GEMMs, but that path costs **~79 ms/pass** and changes the greedy token stream (different attention/GEMM numerics),
+so it measured **614 tok/s with a diverging answer** — reverted (working tree back at `f7eae3e`).
+
+To reach YASAKANI-level edit throughput the copy verify needs a *wide GEMM that reads the weights once while keeping the decode-path
+numerics* (extend the fused TC kernels to 16/32/64 rows per weight tile, or a graphed `cublasLt` block-scaled verify for 33–65 rows),
+plus their pattern-edit copy (learned repeated replacement) for rename-style edits.
+
+
 
 ---
 
