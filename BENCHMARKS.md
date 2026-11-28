@@ -248,6 +248,56 @@ above the dequant is not the bottleneck anyway.
 
 ---
 
+### 1.15 Long-Run Health & Benchmark Battery (post-Wave 21)
+
+Measured on the live `:8765` router with `qwen3.8-27b` (NVFP4, KV q4, DFlash2 + MTP), greedy.
+Scripts: `/opt/bench5090/health_battery{,2..6}.py`, `idle_unload_probe.sh`, `show_metrics.py`.
+
+**Throughput**
+
+| Workload | Measurement |
+| :--- | :--- |
+| `edit_code` / `edit_jsonl` (Yasakani, 5 runs × 2 sessions) | `1,039.0–1,048.0` / `1,062.9–1,086.2 tok/s`, exact 5/5 (see §1.14) |
+| Natural `T=0` 256 tok, `effort=medium` | `164.0–165.8 tok/s` (pre-Wave-21 `166.5–169.7`, same kernels) |
+| Natural `T=0` 256 tok, `effort=none` | `79.5–109.6 tok/s` — free-form prose lowers MTP draft acceptance |
+| Long generation, 1,500 tok | `185.9 tok/s` (no tail degradation) |
+| 3 concurrent clients | serialized (`0.39 → 0.78 → 1.18 s`), throughput unchanged, `0` errors |
+
+**Prefill / context scaling** (HTTP, `effort=none`, cache cleared)
+
+| Prompt | Prefill | Effective |
+| ---: | ---: | ---: |
+| 830 tok | `200 ms` | `4,150 tok/s` |
+| 5,245 tok | `1,437 ms` | `3,650 tok/s` |
+| 19,286 tok | `4,722–4,854 ms` | `4,070–4,087 tok/s` |
+| 38,561 tok | `14,104–14,184 ms` | `2,719–2,734 tok/s` |
+
+Decode at context: `10.3K` `86.0 tok/s`, `19.3K` `93.4–95.0`, `38.6K` `82.6–83.1`. Control plane
+(`/health`) stays at `0.4 ms` median / `0.7 ms` max during a 19K generation.
+
+**Long-run findings**
+
+- **No leak**: VRAM held `28.3–29.0 GiB` across 57 requests, 10 hot swaps, 38K contexts and a
+  30-request prefix-cache soak; `errors_total=0`, `dropped_disconnects=0`, router log has no
+  warning/error lines. Host RAM `3.4 → 7.6 GiB` then flat.
+- **Prefix cache is bounded**: 8/8 slots saturate at `~3.5 GiB` host (`prefix_cache_host_mb`
+  then falls back to `2.9 GiB` by LRU). Reuse works: turn-2 prefill `4,759 ms → 290 ms`.
+- **Idle unload works** (`--idle-unload 60` probe): 76 s idle releases `25.4 GiB`
+  (`28,153 → 2,747 MB`), next request reloads in `27.2 s` and answers correctly. At the production
+  `1800 s` policy, the cost of a 30-minute break is one ~27 s reload.
+- **Cold-clock warning did not reproduce**: after 180 s idle (600 MHz) the first 19.3K prefill ran
+  `4,730 ms` vs `4,722–4,738 ms` warm — clocks ramp inside the kernel, so only reload-scale work
+  is actually penalised.
+- **Model swap blocks the queue**: a swap takes `20–31 s` and the single GPU worker serves it
+  inline, so any request arriving during a swap waits behind it (measured: one soak request at
+  `50.3 s` because a concurrent `self_eval` had swapped to `inkling-2-mini`). Run swaps while idle.
+- **VRAM headroom is thin for the FP8 routes**: `raon-1-mini` peaks at `31.0 GiB` (`1.5 GiB` free)
+  vs `28.3 GiB` for `qwen3.8-27b` (`2.8–3.3 GiB` free).
+- `tools/self_eval_suite.py --check-router` → **8/8 PASS** when run alone; it reports 2/8 failures
+  if it competes with load, so do not run it concurrently with benchmarking.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
