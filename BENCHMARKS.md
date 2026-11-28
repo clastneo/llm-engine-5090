@@ -572,6 +572,47 @@ count — not another kernel variant. No further blind retiling until that is me
 
 ---
 
+### 1.23 The `5120 × 17408` Bandwidth Question — Isolated, With Two Causes Separated
+
+§1.22 left one question: why does that NVFP4 shape run at `725 GB/s` when FP8 shapes with a similar
+block count reach `1,380–1,400 GB/s`? Two candidate causes were tested in isolation with a copy of
+the shipped kernel in which only one thing changes at a time
+(`/opt/bench5090/stride_probe.cu`, `scale_probe.cu`, best-of-3, ≥6 rotating buffers).
+
+**Cause 1 — DRAM row stride: falsified.** Sweeping the weight row pitch at fixed grid (160 blocks),
+fixed logical work and fixed `K` moved the time between `83 µs` and `111 µs` with no monotonic
+trend, and the same configuration measured `119.7 µs` and `92.5 µs` in two runs of the same binary —
+i.e. the sweep is inside the harness noise while a real page-thrash effect would have to be much
+larger to explain a 2× gap. The `K = 17408` row stride is **not** the cause.
+
+**Cause 2 — the per-16-block NVFP4 scale loads: real, and large for the 45 MB shapes.**
+
+| shape (weights) | scales applied | scales removed | delta |
+| :--- | ---: | ---: | ---: |
+| `5120 × 17408` (45 MB) | `71.3 µs` / `625 GB/s` | `53.7 µs` / `829 GB/s` | **−25 %** |
+| `17408 × 5120` (45 MB) | `65.2 µs` / `683 GB/s` | `48.0 µs` / `929 GB/s` | **−26 %** |
+| `10240 × 5120` (26 MB) | `29.0 µs` / `903 GB/s` | `28.2 µs` / `931 GB/s` | −3 % |
+| `5120 × 5120` (13 MB) | `23.7 µs` / `554 GB/s` | `22.9 µs` / `574 GB/s` | −3 % |
+
+Mechanism: each warp reads **8 B** of the 32 B scale sector per iteration (`c = base_c + t`, 4 lanes
+× 2 B), and the four warps of a block read the four different 8 B quarters as *four separate
+requests*. The bytes are right (K/16 per row is exactly sector-aligned) but the request count is 4×.
+The cost only shows up on the shapes that are large enough to be DRAM-bound; the small ones are
+dominated by per-block ramp/tail and do not care.
+
+**Second limit, also visible in the table:** even with scales removed the isolated kernel tops out at
+`829–931 GB/s`, so scale traffic is not the whole story. For the same output rows an NVFP4 call moves
+half the bytes of an FP8 call, which leaves the fixed per-block cost (ramp/tail) twice as visible —
+that is the most likely origin of the remaining NVFP4-vs-FP8 gap, and it is a property of 4-bit
+weights, not of the row stride.
+
+**Next experiment this points at** (not implemented): stage the block's scale sector in shared memory
+once per iteration — one 32 B global request instead of four 8 B ones. The per-warp k partition does
+not change, so results stay bit-identical. Upper bound on the gain from the table: `~25 %` on the two
+45 MB shapes and `~0` on the rest, i.e. roughly `0.6–0.9 ms/pass ≈ +3 %`.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
