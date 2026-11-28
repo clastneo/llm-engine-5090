@@ -465,6 +465,50 @@ kernel that already exists for `B = 9..32`.
 
 ---
 
+### 1.20 Where the Wide-GEMM Bandwidth Goes (per-shape accounting)
+
+`LE5090_SHAPE_LOG=1` now prints every distinct wide-GEMM launch (kind, rows, cols, batch) — added
+because CUPTI gives time per launch shape but not the weight bytes behind it. Combined with the
+CUPTI duration clusters of one `--no-graph` run, the engine's real decode shapes are:
+
+| kernel | shape (rows × cols) | weight MB | x MB / pass | x/w | µs / call | weight GB/s |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| FP8 | `12288 × 5120` | 62.9 | 125.8 | 2.0 | `45.5` | **1,380** |
+| FP8 | `10240 × 5120` | 52.4 | 104.9 | 2.0 | `37.5` | **1,400** |
+| FP8 | `6144 × 5120` | 31.5 | 62.9 | 2.0 | `~29` | `~1,080` |
+| FP8 | `5120 × 6144` | 31.5 | 62.9 | 2.0 | `~26` | `~1,210` |
+| FP8 | `1024 × 5120` | 5.2 | 10.5 | 2.0 | `17.5` | **297** |
+| NVFP4 | `5120 × 17408` (down) | 44.6 | **178.3** | **4.0** | `61.5` | **725** |
+| NVFP4 | gate+up `17408 × 5120` | 89.2 | **356.6** (2 passes) | 4.0 | `89.5` | **997** |
+
+Attribution note: clusters are matched to shapes by size ordering; call counts corroborate
+(e.g. the `12288` shape runs `15/pass` = the 16 full-attention layers, the `10240` shape `45/pass`
+= the 48 GDN layers).
+
+**Reading it.** The activation matrix is re-read once per 32-row block, so per pass it costs
+`blocks × 32 × cols × 2 B` — for the low-bit weights that is 2–4× the weight bytes, and it is served
+from L2 (the whole `x` is 0.3–1.1 MB). The shapes that sit at the DRAM ceiling are exactly the ones
+where that traffic overlaps the weight stream; the shapes that fall to 725–997 GB/s are the ones
+where it does not:
+
+- **`5120 × 17408` NVFP4 (down_proj) — 725 GB/s**: `178 MB` of x per pass against `44.6 MB` of
+  weights (x/w = 4). A two-term model (`w/1,400 + x/L2`) fits `61.5 µs` with an effective L2 rate
+  around `2.9 TB/s`; the same model reproduces the `37.5 µs` of the FP8 `10240` shape only if the
+  two streams overlap there. In other words this kernel is activation-traffic bound, not DRAM bound.
+- **gate/up — 997 GB/s**: the two-pass structure (gate, then up; it exists to keep gate
+  accumulators out of the register file) reads `x` **twice**, i.e. `356 MB` of activation traffic
+  per pass — the single largest non-weight stream in the decode path.
+- **`1024 × 5120` FP8 — 297 GB/s**: `5.2 MB` per call over a 32-block grid; launch/ramp bound, not
+  bandwidth bound. Retiling does not help this one (§1.17); only fewer/bigger launches would.
+
+**Consequence for the next step** (not yet implemented): keep the per-warp k slice and put **two
+row groups of four warps in one block (64 rows)**. That halves the activation traffic without
+changing any accumulation order (bit-exact), and register use per thread is unchanged. Predicted
+from the table: `5120×17408` `61.5 → ~40 µs` and gate/up `89.5 → ~75 µs`, i.e. roughly
+`1.9 ms/pass ≈ +7 %`, with the FP8 shapes unaffected because they are already DRAM bound.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:

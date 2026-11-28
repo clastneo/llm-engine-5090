@@ -2369,12 +2369,33 @@ int32_t le5090_cuda_graph_destroy(void* exec) {
     return (int32_t)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec));
 }
 
+// LE5090_SHAPE_LOG=1 prints every distinct (kind, rows, cols, batch) wide-GEMM launch once. That is
+// the input to the per-shape bandwidth accounting in BENCHMARKS 1.20 -- CUPTI gives the time per
+// launch shape, this gives the weight bytes for it.
+static void log_wide_shape(const char* who, int kind, int rows, int cols, int B) {
+    static const bool enabled = getenv("LE5090_SHAPE_LOG") != nullptr;
+    if (!enabled) return;
+    static int seen_n = 0;
+    static int seen[96][3];
+    for (int i = 0; i < seen_n; ++i) {
+        if (seen[i][0] == kind && seen[i][1] == rows && seen[i][2] == cols) return;
+    }
+    if (seen_n < 96) {
+        seen[seen_n][0] = kind;
+        seen[seen_n][1] = rows;
+        seen[seen_n][2] = cols;
+        ++seen_n;
+    }
+    fprintf(stderr, "[shape] %s kind=%d rows=%d cols=%d B=%d\n", who, kind, rows, cols, B);
+}
+
 // --- Linear GEMV (B <= 32 Zero-Shuffle TC!) & cuBLAS Tensor Core Prefill GEMM (B > 32) ---
 void le5090_launch_linear_h(
     const llm5090::LinearWeight* w, const void* x_h, float* y, int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
     if (B > 8 && B <= 32) {
+        log_wide_shape("linear", static_cast<int>(w->kind), w->rows, w->cols, B);
         int grid_tc = (w->rows + 31) / 32;   // wide kernels cover 32 output rows per block
         if (w->kind == llm5090::WeightKind::NVFP4) {
             if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
@@ -2527,6 +2548,7 @@ void le5090_launch_fused_gate_up_swiglu(
     }
     if (B > 8 && B <= 32) {
         int grid_wide = (w_gate->rows + 31) / 32;   // wide gate/up kernel: 32 rows per block
+        log_wide_shape("gate_up", static_cast<int>(w_gate->kind), w_gate->rows, w_gate->cols, B);
         if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
             llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_wide), 128, s,
                 gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
