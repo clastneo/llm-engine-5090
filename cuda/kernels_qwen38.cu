@@ -2310,6 +2310,49 @@ q38_gdn_replay_rec_all48_kernel(
     for (int i = 0; i < 32; ++i) S_dst[i * GDN_HEAD_DIM] = s_col[i];
 }
 
+// Row-loop mapping of the tiny bf16 GEMV: one warp per row, up to TINY_GEMV_ROWLOOP_TOKENS tokens
+// per warp so one weight fetch serves them all (8x less weight traffic than per-token warps).
+// Used when the token-split mapping below would oversubscribe the device -- see the launcher.
+__global__ void __launch_bounds__(128)
+q38_bf16_linear_row_kernel(
+    const __nv_bfloat16* __restrict__ w,
+    const __half* __restrict__ x_h,
+    float* __restrict__ y,
+    int N, int K, int B) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp;
+    int b0 = blockIdx.y * TINY_GEMV_ROWLOOP_TOKENS;
+    if (row >= N || b0 >= B) return;
+    int n_tok = min(TINY_GEMV_ROWLOOP_TOKENS, B - b0);
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * K);
+    float acc[TINY_GEMV_ROWLOOP_TOKENS] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int k_vec = K >> 3;
+    for (int blk = lane; blk < k_vec; blk += 32) {
+        uint4 w8 = __ldg(wr + blk);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
+        float2 w0 = __bfloat1622float2(wb[0]), w1 = __bfloat1622float2(wb[1]);
+        float2 w2 = __bfloat1622float2(wb[2]), w3 = __bfloat1622float2(wb[3]);
+        int koff = blk << 3;
+        #pragma unroll
+        for (int t = 0; t < TINY_GEMV_ROWLOOP_TOKENS; ++t) {
+            if (t >= n_tok) break;
+            uint4 x8 = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)(b0 + t) * K + koff));
+            const __half2* xb = reinterpret_cast<const __half2*>(&x8);
+            float2 x0 = __half22float2(xb[0]), x1 = __half22float2(xb[1]);
+            float2 x2 = __half22float2(xb[2]), x3 = __half22float2(xb[3]);
+            acc[t] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
+                     fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, acc[t]))))))));
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < TINY_GEMV_ROWLOOP_TOKENS; ++t) {
+        if (t >= n_tok) break;
+        float v = warp_sum(acc[t]);
+        if (lane == 0) y[(size_t)(b0 + t) * N + row] = v;
+    }
+}
+
 // Vectorized Tiled BF16 GEMM on FP16 input (used for in_proj_a, in_proj_b [48, 5120])
 //
 // 48 rows x 32 tokens is M,N-small / K-large, so threadblocks -- not bandwidth -- were the limit:
@@ -2380,9 +2423,30 @@ extern "C" {
 
 void qwen38_bf16_linear_h(
     const void* w, const void* x_h, float* y, int32_t N, int32_t K, int32_t B, void* stream) {
-    dim3 grid(N, (B + 3) / 4);   // one warp per (row, token); see q38_bf16_linear_h_kernel
-    llm5090::q38_bf16_linear_h_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const __nv_bfloat16*>(w), static_cast<const __half*>(x_h), y, N, K, B);
+    // One warp per (row, token) needs ~N*B warps. When that is far above what the device can hold,
+    // the token split only buys redundant weight reads, so fall back to the row-loop mapping (which
+    // fetches each weight once per 8-token group). Both mappings are bit-identical.
+    // LE5090_TINY_GEMV=row|split forces one mapping for measurement.
+    static const int forced = [] {
+        const char* e = getenv("LE5090_TINY_GEMV");
+        if (!e) return -1;
+        if (e[0] == 'r') return 0;
+        if (e[0] == 's') return 1;
+        return -1;
+    }();
+    bool split = (forced >= 0)
+                     ? (forced == 1)
+                     : ((long long)N * B <= 2LL * llm5090::device_limits().resident_warps());
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (split) {
+        dim3 grid(N, (B + 3) / 4);   // one warp per (row, token)
+        llm5090::q38_bf16_linear_h_kernel<<<grid, 128, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(w), static_cast<const __half*>(x_h), y, N, K, B);
+    } else {
+        dim3 grid((N + 3) / 4, (B + llm5090::TINY_GEMV_ROWLOOP_TOKENS - 1) / llm5090::TINY_GEMV_ROWLOOP_TOKENS);
+        llm5090::q38_bf16_linear_row_kernel<<<grid, 128, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(w), static_cast<const __half*>(x_h), y, N, K, B);
+    }
 }
 
 void qwen38_mtp_prep_step(
@@ -2678,13 +2742,13 @@ void qwen38_lm_head_sample(
             const uint8_t* wd = static_cast<const uint8_t*>(unembed->data);
             const __half* xh = static_cast<const __half*>(x_h);
             if (out_logits == nullptr) {
-                if (B <= 16) {
+                if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
                     llm5090::launch_pdl(llm5090::q38_lm_head_nvfp4_wide_kernel<2, false>, dim3(llm5090::LM_HEAD_BLOCKS), 128, s, wd, unembed->scales, unembed->global_scale, xh, (float*)nullptr, scratch_val, scratch_idx, unembed->rows, B);
                 } else {
                     llm5090::launch_pdl(llm5090::q38_lm_head_nvfp4_wide_kernel<4, false>, dim3(llm5090::LM_HEAD_BLOCKS), 128, s, wd, unembed->scales, unembed->global_scale, xh, (float*)nullptr, scratch_val, scratch_idx, unembed->rows, B);
                 }
             } else {
-                if (B <= 16) {
+                if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
                     llm5090::launch_pdl(llm5090::q38_lm_head_nvfp4_wide_kernel<2, true>, dim3(llm5090::LM_HEAD_BLOCKS), 128, s, wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows, B);
                 } else {
                     llm5090::launch_pdl(llm5090::q38_lm_head_nvfp4_wide_kernel<4, true>, dim3(llm5090::LM_HEAD_BLOCKS), 128, s, wd, unembed->scales, unembed->global_scale, xh, out_logits, scratch_val, scratch_idx, unembed->rows, B);

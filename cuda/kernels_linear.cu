@@ -2377,7 +2377,7 @@ void le5090_launch_linear_h(
     if (B > 8 && B <= 32) {
         int grid_tc = (w->rows + 31) / 32;   // wide kernels cover 32 output rows per block
         if (w->kind == llm5090::WeightKind::NVFP4) {
-            if (B <= 16) {
+            if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
                 llm5090::launch_pdl(llm5090::linear_nvfp4_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
                     static_cast<const uint8_t*>(w->data), w->scales, w->global_scale, xh, y, w->rows, w->cols, B);
             } else {
@@ -2386,7 +2386,7 @@ void le5090_launch_linear_h(
             }
             return;
         } else if (w->kind == llm5090::WeightKind::FP8) {
-            if (B <= 16) {
+            if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
                 llm5090::launch_pdl(llm5090::linear_fp8_tc_wide_kernel<2>, dim3(grid_tc), 128, s,
                     static_cast<const uint8_t*>(w->data), w->row_scales, xh, y, w->rows, w->cols, B);
             } else {
@@ -2442,6 +2442,21 @@ void le5090_launch_prefill_gemm_h(
             std::exit(1);
         }
         return;
+    }
+
+    // Quantized weights that miss the native cublasLt block-scaled path (unaligned rows/cols, or a
+    // null f16 scratch) are dequantised to a 2-byte scratch before the GEMM -- 4-8x the traffic.
+    // That used to be silent, which makes a new model look like a mystery slowdown, so warn once.
+    if (w->kind == llm5090::WeightKind::NVFP4 || w->kind == llm5090::WeightKind::FP8) {
+        static bool warned_fallback = false;
+        if (!warned_fallback) {
+            warned_fallback = true;
+            fprintf(stderr,
+                    "[linear] prefill GEMM fallback to dequant+f16 cublas (%s, rows=%d cols=%d B=%d, "
+                    "scratch=%s): check rows%%16 cols%%32 alignment\n",
+                    w->kind == llm5090::WeightKind::NVFP4 ? "NVFP4" : "FP8",
+                    w->rows, w->cols, B, w_f16_scratch ? "ok" : "null");
+        }
     }
 
     __half* wf16 = static_cast<__half*>(w_f16_scratch);
@@ -2512,7 +2527,7 @@ void le5090_launch_fused_gate_up_swiglu(
     }
     if (B > 8 && B <= 32) {
         int grid_wide = (w_gate->rows + 31) / 32;   // wide gate/up kernel: 32 rows per block
-        if (B <= 16) {
+        if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
             llm5090::launch_pdl(llm5090::fused_nvfp4_gate_up_swiglu_tc_wide_kernel<2>, dim3(grid_wide), 128, s,
                 gd, w_gate->scales, w_gate->global_scale, ud, w_up->scales, w_up->global_scale, xh, oh, w_gate->rows, w_gate->cols, B);
         } else {

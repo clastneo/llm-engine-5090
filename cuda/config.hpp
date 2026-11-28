@@ -18,6 +18,14 @@ constexpr int NUM_GDN_LAYERS = 48;  // all other layers
 constexpr int VOCAB_SIZE = 248320;
 constexpr float RMS_EPS = 1e-6f;
 
+// Wide (B = 9..32) tensor-core GEMV dispatch: number of 8-row batch tiles per block.
+// B <= TC_WIDE_TILES2_MAX_B -> 2 tiles, above -> 4 (register pressure vs occupancy, measured).
+constexpr int TC_WIDE_TILES2_MAX_B = 16;
+
+// Tiny-N bf16 GEMV (GDN in_proj_a/b): the row-loop mapping processes up to this many tokens per
+// warp so one weight fetch serves them all (see q38_bf16_linear_row_kernel).
+constexpr int TINY_GEMV_ROWLOOP_TOKENS = 8;
+
 // Full Gated Attention (16 layers)
 constexpr int NUM_HEADS = 24;
 constexpr int NUM_KV_HEADS = 4;

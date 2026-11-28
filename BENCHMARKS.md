@@ -391,6 +391,41 @@ in K, so two points are not enough to fit `t = c + bytes/BW`). If it is confirme
 
 ---
 
+### 1.18 Portability Pass — Device-Derived Dispatch, Guarded Fallbacks (no measurable cost)
+
+Everything below is behaviour-preserving on this GPU; the point is that the thresholds now come
+from the device/shape instead of literals, and the two silent cliffs have predicates and a warning.
+
+| Change | Before | After |
+| :--- | :--- | :--- |
+| Device limits | nothing queried; thresholds baked in | `device_limits()` — cached `sm_count` / `threads_per_sm` → `resident_warps()`, no SM literal anywhere |
+| Tiny bf16 GEMV mapping | token-split for every shape (32× redundant weight reads if `N` is large) | split when `N × B ≤ 2 × resident_warps`, else the row-loop mapping (`TINY_GEMV_ROWLOOP_TOKENS`); `LE5090_TINY_GEMV=row|split` forces either |
+| Wide-GEMM batch tiles | `B <= 16` literal in three files (5 sites) | `TC_WIDE_TILES2_MAX_B` in `config.hpp` |
+| Prefill GEMM fallback | silent dequant → f16 → cublas (4–8× traffic) when `rows%16`/`cols%32` misalign | one warning per process naming the shape and the cause |
+
+Verification:
+
+- **Both tiny-GEMV mappings are bit-identical**: byte comparison over `B = 1,2,4,8,9,16,24,32` at
+  `N=48`, plus `N=96` and `N=1024` — `bitdiff 0/…` in every case
+  (`/opt/bench5090/verify_tiny.cu`).
+- **The predicate picks the right branch**: `N=48` → split (1,536 of 8,160 resident warps);
+  `N=1024, B=32` → row loop (32,768 warps).
+- **Forcing the row loop end-to-end** still answers exactly (`exact 3/3` on both edit cases) and
+  measures `1,050.3 / 1,091.2 tok/s` vs the split's `1,152.7 / 1,205.0` — i.e. the guard costs
+  ~10 % when it is wrong, so it matters.
+- **Performance neutral on the shipped configuration** (5 runs each, same session):
+
+| Task | before this pass | after | Δ |
+| :--- | ---: | ---: | ---: |
+| `edit_code` | `1,153.4` | `1,152.7` | `−0.06 %` |
+| `edit_jsonl` | `1,187.1` | `1,205.0` | `+1.5 %` |
+| Natural `T=0` 256 tok `effort=medium` | `173.0–173.3` | `171.6–172.4` | `−0.5 %` (noise) |
+| Answer | `exact 5/5` | `exact 5/5` | — |
+
+- No fallback warnings in normal operation (`grep -c` on the router log: `0`).
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:

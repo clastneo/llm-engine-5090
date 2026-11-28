@@ -13,6 +13,27 @@ namespace llm5090 {
 // Blackwell (sm_120a) PDL, Streaming Load, PTX Dequant, and Tensor Core MMA
 // ============================================================================
 
+// Cached device limits. Dispatch heuristics derive their thresholds from these instead of a
+// hard-coded SM count, so the same build adapts when the engine moves to another GPU.
+struct DeviceLimits {
+    int sm_count;
+    int threads_per_sm;
+    int resident_warps() const { return sm_count * (threads_per_sm / 32); }
+};
+
+inline const DeviceLimits& device_limits() {
+    static const DeviceLimits limits = [] {
+        int dev = 0, sm = 0, tps = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) sm = 0;
+        if (cudaDeviceGetAttribute(&tps, cudaDevAttrMaxThreadsPerMultiProcessor, dev) != cudaSuccess) tps = 0;
+        if (sm <= 0) sm = 132;    // H100-class fallback if the query fails
+        if (tps <= 0) tps = 1536;
+        return DeviceLimits{sm, tps};
+    }();
+    return limits;
+}
+
 __device__ __forceinline__ void pdl_wait() {
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
