@@ -224,7 +224,9 @@ dumped outputs across 11 shape/batch combinations against `HEAD`).
 | :--- | ---: | ---: | ---: |
 | wide GEMV, 1.07 GiB of weights, `B=32` | `2.60 ms` (`455 GB/s`) | **`0.97 ms` (`1,240 GB/s`)** | **`2.69×`** |
 
-End-to-end (5 runs each, live `:8765`, greedy, thinking off, same protocol as §1.13):
+End-to-end (5 runs each, live `:8765`, greedy, thinking off, same protocol as §1.13). The model under
+test is the resident **Qwen3.8-27B NVFP4 (Q4)** route; the `edit_*` workload is the YASAKANI public
+edit **case set** (prompt + `expected` text), not a different model or runtime.
 
 | Task | Before | **After (mean / min–max)** | Answer |
 | :--- | ---: | ---: | :--- |
@@ -253,11 +255,15 @@ above the dequant is not the bottleneck anyway.
 Measured on the live `:8765` router with `qwen3.8-27b` (NVFP4, KV q4, DFlash2 + MTP), greedy.
 Scripts: `/opt/bench5090/health_battery{,2..6}.py`, `idle_unload_probe.sh`, `show_metrics.py`.
 
-**Throughput**
+**Throughput** — all rows are the resident **Qwen3.8-27B NVFP4 (Q4)** route
+(`/opt/models/qwen38-27b-nvfp4`, 4-bit NVFP4 group-16 MLP + `lm_head`, FP8 attention projections
+per the checkpoint's own `hf_quant_config.json`, 16.81 GiB VRAM arena, KV q4). The `edit_*` rows use
+the YASAKANI public edit **cases** as their prompt/expected-text workload; no YASAKANI model or
+runtime is involved (`model` echoed by the API: `qwen3.8-27b-nvfp4`).
 
 | Workload | Measurement |
 | :--- | :--- |
-| `edit_code` / `edit_jsonl` (Yasakani, 5 runs × 2 sessions) | `1,039.0–1,048.0` / `1,062.9–1,086.2 tok/s`, exact 5/5 (see §1.14) |
+| `edit_code` / `edit_jsonl` (Q4, 5 runs × 2 sessions + 3-run re-check) | `1,039.0–1,049.5` / `1,062.9–1,086.2 tok/s`, exact 5/5 and 3/3 |
 | Natural `T=0` 256 tok, `effort=medium` | `164.0–165.8 tok/s` (pre-Wave-21 `166.5–169.7`, same kernels) |
 | Natural `T=0` 256 tok, `effort=none` | `79.5–109.6 tok/s` — free-form prose lowers MTP draft acceptance |
 | Long generation, 1,500 tok | `185.9 tok/s` (no tail degradation) |
