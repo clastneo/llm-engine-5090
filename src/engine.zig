@@ -1820,6 +1820,9 @@ pub const Qwen38Engine = struct {
             const rem_toks: usize = @as(usize, max_new_tokens) - res.tokens_generated;
             const rem_ctx: usize = if (self.cur_pos + 1 < self.max_seq) @as(usize, self.max_seq - self.cur_pos - 1) else 0;
             if (rem_ctx == 0) break;
+            // Copy-pass width cap: B = k + 1 must stay <= 32 so the verify uses the
+            // wide GEMV path instead of the B>32 prefill GEMM path (measured 2x+ slower
+            // per pass, and it also changes the greedy token stream).
             const max_k = @min(@min(rem_toks - 1, rem_ctx), spec_max_batch - 1);
             if (max_k == 0) {
                 cur_tok = self.decode_step(cur_tok);
