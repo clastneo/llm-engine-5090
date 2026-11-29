@@ -1209,6 +1209,65 @@ vllm serve /opt/models/qwen38-27b-nvfp4 --served-model-name qwen3.8-27b \
 
 ---
 
+### 1.28 llama.cpp 0.9.0 on the same 27B: n-gram speculation gives 567/737 tok/s, the wide verify pass does not
+
+Same model family, its usual container: Unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` (16.45 GB, Q4_K_M)
+on Unsloth's Windows llama.cpp **0.9.0-dev (build 12347, `c2cf5f983`)**, CUDA `ggml-cuda.dll`,
+`-c 16384 -ngl 99 -fa auto -np 1`, chat template `enable_thinking:false`. Live VRAM 19.5 GiB,
+prefill 3,660–3,906 tok/s. Timings below are the server's own `slot print_timing` lines plus the
+same `e2e.py` end-to-end probe, greedy, 2–3 runs.
+
+| arm | `edit_code` | `edit_jsonl` | draft acceptance | mean len | exact |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| no speculation | **72** | **73** | — | — | 0/3 (`sim .9998`) |
+| `--spec-type ngram-simple` | **567** (526–608) | **737** (662–812) | 0.897 / 0.929 | 44.08 / 45.60 | 0/2 (`sim .9998`) / 2/2 |
+| `--spec-type ngram-map-k` | 564 | **88** | 0.897 / 0.365–0.399 | 44.81 / 12.14 | 0/2 / 2/2 |
+
+Without speculation llama.cpp is a clean weight-bound decode: **13.7–14.0 ms/token** for 16.45 GB,
+i.e. ~1.2 TB/s of effective weight traffic. With `ngram-simple` it retires **~47 tokens per pass**
+(4,437 accepted over 44.08 mean len on `edit_code`; 2,765 over 45.60 on `edit_jsonl`), which is the
+same width class as YASAKANI's 49.6. The problem is the pass: 7,712 ms for ~101 passes is **~77 ms**
+on `edit_code` and 3,441 ms for ~61 passes is **~57 ms** on `edit_jsonl`, against **23.6 ms** for
+this engine at 28.7 tokens and 23.7 ms for YASAKANI at 49.6.
+
+So llama.cpp proves the width half of the thesis and disproves the "width is all of it" reading:
+it has YASAKANI's width and less than half its throughput, because a 47-token verify pass moves
+16.45 GB in 57–77 ms (214–289 GB/s effective) — the wide pass is **not** weight-bound. That is the
+same wall §1.12/§1.24 hit from the other side: at B≈47 our own pass also inflates (39 ms), just
+less than llama.cpp's does.
+
+Two secondary findings:
+
+* **The n-gram implementation is workload-specific.** `ngram-map-k` matches `edit_code` at 564 tok/s
+  but collapses on `edit_jsonl` (88 tok/s, mean len 12.1, acceptance 0.37) where `ngram-simple`
+  gets 737. llama.cpp's own `--spec-type` choice is as consequential as vLLM's width choice.
+* **The fast arms are not exact.** `edit_code` at 567/564 tok/s is one token off (`sim .9998`,
+  exact 0/2), the same batch-numerics effect recorded for vLLM's wide n-gram and our own B>32.
+  `edit_jsonl` stays exact 2/2.
+
+Cross-engine standings after this round (e2e, thinking off, warm runs; contexts and quants differ
+and are listed):
+
+| engine | weights | ctx | `edit_code` | `edit_jsonl` | exact (code / jsonl) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| llm-engine-5090 | 19 GB NVFP4/FP8 | 256K Q4 | **1,146–1,250** | **1,184** | 3/3 / 3/3 |
+| YASAKANI | 11.5 GB `.yskn` | 256K int8 | **1,957–2,048** | **2,187** | 0/3 (`sim .9998`) / 3/3 |
+| vLLM 0.30, n-gram ×32 | 20.4 GB (same file) | 16K | 707–824 | — | 0/2 (`sim .9981`) |
+| llama.cpp 0.9, n-gram-simple | 16.45 GB Q4_K_M | 16K | 567 | 737 | 0/2 (`sim .9998`) / 2/2 |
+| llama.cpp 0.9, no spec | 16.45 GB Q4_K_M | 16K | 72 | 73 | 0/3 (`sim .9998`) |
+| vLLM 0.30, MTP ×3 | 20.4 GB | 16K | 128 | 140 | 3/3 / 3/3 |
+
+Reproduction (the only llama.cpp-specific gotcha is that the model's MTP tensors are unused and
+ignored by this build):
+
+```
+llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 16384 -ngl 99 -fa auto \
+  --alias qwen3.8-27b --chat-template-kwargs '{"enable_thinking":false}' \
+  --spec-type ngram-simple --host 127.0.0.1 --port 38930 -np 1
+```
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
