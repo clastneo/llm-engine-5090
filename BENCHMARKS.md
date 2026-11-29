@@ -1029,6 +1029,32 @@ B-dependent remainder (attention 4.0, GDN 1.5, launch/idle 3.1) may or may not s
 down requires the implementation, plus matching `TILES_B=8` attention/GDN kernels, graph tables for
 B ≤ 64 and a bit-exactness pass — half a day to a day of work for a lever worth roughly +20–40 %.
 
+**Implemented and rejected — the pass is not weight-bound.** Built it: `TILES_B=8` variants for the
+NVFP4 and FP8 wide GEMV, the NVFP4 gate/up fusion and the lm_head, `TC_WIDE_MAX_B = 64`, the decode
+attention launcher widened to 64, and `spec_max_batch = 64`. It works and the arithmetic holds up
+(`edit_code`/`edit_jsonl` stay byte-exact, `a4ac54f14c9f11ed` / `53389e0aa10d55ed`), but:
+
+| | shipped (B≤32) | wide (B≤64) | Δ |
+| :--- | ---: | ---: | ---: |
+| `edit_code` drafts/pass | 29.10 | 53.26 | +83 % |
+| `edit_code` acceptance | 0.952 | **0.857** | −10 pt |
+| `edit_code` tokens/pass | 28.71 | **46.62** | +62 % |
+| `edit_code` pass | 23.9 ms | **39.0 ms** | **+63 %** |
+| `edit_code` tok/s | 1,200 | 1,196 | **0 %** |
+| `edit_jsonl` tok/s | 1,274 | 1,309 | +3 % |
+| `code_ctx` tok/s | 1,139 | 1,056 | −7 % |
+
+The pass time tracks the token count almost exactly, so the extra tokens buy nothing: the decode pass
+is **not** weight-traffic-bound at B≈29, and the B-proportional work (GDN's sequential recurrence over
+the batch, attention over more queries, the mma work, x traffic) fills in whatever the weight
+amortisation saves. Acceptance also falls because the longer n-gram drafts are less often right, and
+`natural`/`code_ctx` end up with a different stream. Reverted.
+
+So the honest end state: the "leave B=32" cap is not the reason this engine is 1.75x slower per emitted
+token than YASAKANI — widening it changes nothing. What differs is cost *per pass at the same token
+count* (0.84 ms/token here vs 0.48 ms/token there), which points at the B-proportional work and at
+YASAKANI's 11.5 GB of weights, not at the verify width.
+
 ---
 
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
