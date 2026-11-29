@@ -1008,6 +1008,27 @@ known occupancy failure mode next door — not a measured win. §1.12's own numb
 it recorded ~45 ms/pass at 630–650 tok/s, and Waves 20–22 have since halved the pass to ~24 ms at
 1,195 tok/s.
 
+**Probed before committing to it** (`tb8_probe.cu` includes the real `kernels_linear.cu`, so it times
+the shipped kernel source; best of 30, one GEMV of the pass, 50 MB / 63 MB weight shapes):
+
+| shape | shipped (`TILES_B=4`, B=32) | `TILES_B=8`, B=64 | gain in tok/s-of-pass |
+| :--- | ---: | ---: | ---: |
+| gate/up 17408x5120 (f4) | 0.054 ms, 924 GB/s | 0.080 ms, 626 GB/s | **1.36x** |
+| down 5120x17408 (f4) | 0.063 ms, 799 GB/s | 0.098 ms, 512 GB/s | **1.28x** |
+| q_proj 12288x5120 (fp8) | 0.045 ms, 1,407 GB/s | 0.069 ms, 912 GB/s | **1.30x** |
+| o_proj 5120x6144 (fp8) | 0.029 ms, 1,075 GB/s | 0.052 ms, 609 GB/s | **1.13x** |
+
+So the honest kernel-level expectation is **+13 to +36 % (median 1.29x), not 2x**: at B=64 the block
+already loses ~35 % of its bandwidth (924 -> 626 GB/s), and the win comes only from amortising that
+over twice the tokens. It also confirms these kernels are only partly weight-bound at B=32 — at B=16
+the same shape runs 1,140 GB/s.
+
+End-to-end that projects to somewhere between **+20 % and +70 %**, because only the weight traffic is
+fixed: the three GEMM groups (~14.7 ms of the 23.9 ms pass) inflate ~1.29x to 19 ms, while the
+B-dependent remainder (attention 4.0, GDN 1.5, launch/idle 3.1) may or may not scale. Pinning that
+down requires the implementation, plus matching `TILES_B=8` attention/GDN kernels, graph tables for
+B ≤ 64 and a bit-exactness pass — half a day to a day of work for a lever worth roughly +20–40 %.
+
 ---
 
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
