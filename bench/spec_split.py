@@ -79,6 +79,7 @@ def load_cases():
               raw["edit_code"].get("expected_sha"))]
     for name, path, mt in (("code_free", "code_refactor.txt", 900),
                            ("code_ctx", "code_ctx.txt", 4096),
+                           ("long_prefill", "long_a.txt", 32),
                            ("natural", "natural.txt", 400)):
         txt = open(os.path.join(HERE, "prompts", path), encoding="utf-8").read()
         cases.append((name, [{"role": "user", "content": txt}], mt, None))
@@ -118,7 +119,7 @@ def run(model, messages, max_new, want_sha):
 
 
 HDR = (f"{'case':<18}{'gen':>6}{'steps':>7}{'draft/st':>10}{'accept':>9}"
-       f"{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'smclk':>7}{'sha':>24}  flag")
+       f"{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'pf_ms':>8}{'smclk':>7}{'sha':>24}  flag")
 
 
 def main():
@@ -152,15 +153,16 @@ def main():
             sha_txt = r["sha"] + ("(ok)" if r["sha_ok"] else "" if r["sha_ok"] is None else "(STALE)")
             print(f"{name if i == 1 else '':<18}{r['gen']:>6}{r['steps']:>7}"
                   f"{r['drafts_per_step']:>10.2f}{r['accept']:>9.3f}{r['tok_per_step']:>8.2f}"
-                  f"{r['pass_ms']:>9.1f}{r['tps']:>9.1f}{r['smclk']:>7}{sha_txt:>24}  {flags}", flush=True)
+                  f"{r['pass_ms']:>9.1f}{r['tps']:>9.1f}{r['prefill']:>8.0f}{r['smclk']:>7}"
+                  f"{sha_txt:>24}  {flags}", flush=True)
         summary[name] = {k: statistics.median(r[k] for r in runs)
-                         for k in ("drafts_per_step", "accept", "tok_per_step", "pass_ms", "tps")}
+                         for k in ("drafts_per_step", "accept", "tok_per_step", "pass_ms", "tps", "prefill")}
         summary[name]["shas"] = {r["sha"] for r in runs}
         summary[name]["cold"] = sum(1 for r in runs if r["smclk"] < CLOCK_MIN)
         summary[name]["trunc"] = sum(1 for r in runs if r["trunc"])
 
     print("\n=== median of %d runs ===" % a.n)
-    print(f"{'case':<18}{'draft/st':>10}{'accept':>9}{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'sha':>24}")
+    print(f"{'case':<18}{'draft/st':>10}{'accept':>9}{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'pf_ms':>8}{'sha':>24}")
     for name, s in summary.items():
         note = ""
         if s["cold"]:
@@ -168,7 +170,7 @@ def main():
         if s["trunc"]:
             note += f"  [{s['trunc']} TRUNC]"
         print(f"{name:<18}{s['drafts_per_step']:>10.2f}{s['accept']:>9.3f}"
-              f"{s['tok_per_step']:>8.2f}{s['pass_ms']:>9.1f}{s['tps']:>9.1f}"
+              f"{s['tok_per_step']:>8.2f}{s['pass_ms']:>9.1f}{s['tps']:>9.1f}{s['prefill']:>8.0f}"
               f"{','.join(sorted(s['shas'])):>24}{note}")
 
 
