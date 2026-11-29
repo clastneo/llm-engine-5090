@@ -868,12 +868,25 @@ is unaffected, as expected: the decode attention kernel is a different one.
 
 Only 33 % of attention was recovered from halving the traffic, so the rest is not traffic: doubling
 TQ doubles the per-thread accumulator (`acc[2][8][4]`) and Q fragments (`qa[2][4][4]`), which lowers
-occupancy. That is the wall for the next step:
+occupancy. That is the wall for the next step.
 
-* **TQ = 64** would halve traffic again but needs ~200 registers per thread; it needs 8 warps with
-  32-dim slices, i.e. a real restructure of the warp↔dim mapping.
-* **Sharing one KV head across its 6 query heads** is worth another 6× on the same term and has the
-  same register problem.
+**Rejected: TQ = 64 with 8 warps.** Measured, not assumed:
+
+* Splitting the extra warps by **dim** (8 x 32-dim slices) does halve the traffic, but it changes the
+  QK^T partial summation from 4 terms to 8, so the tokens change (`edit_code` becomes
+  `e938ba660ee3a60b`, `exact 0/5`, `sim 0.999823`). Not acceptable for a kernel that is supposed to be
+  arithmetic-neutral.
+* Splitting by **row** instead (2 row halves x the same 4 dim slices, so the accumulation order is
+  untouched) is bit-identical — `a4ac54f14c9f11ed`, `tok/step` 28.713, i.e. exactly the TQ = 32 values
+  — but it is **35 % slower on attention**: 1,389.7 → 1,874.1 ms, prefill window 3,861 → 4,527 ms.
+  Each block then carries twice the serial work at ~2.5 blocks/SM (25 % occupancy: 256 threads x
+  ~100 regs exceeds the 64K register file), and the lost latency hiding costs more than the halved
+  traffic saves.
+
+So TQ = 32 is the local optimum: it halves KV traffic without doubling the per-block state.
+Reverted. What is left in attention is structural rather than parametric — sharing one KV head across
+its 6 query heads means staging the KV tile once per block and running 6 QK/PV pipelines against it.
+
 * **`sm89_xmma_gemm` at 223 ms (5.1 %)** is a separate and cheaper lead: cublasLt is choosing a
   Hopper-generation kernel on sm_120 for some shape.
 
