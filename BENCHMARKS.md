@@ -961,6 +961,34 @@ With thinking **off** this engine reproduces the expected text exactly on both c
 engine's own `edit_code` answer shifts by one token too, so the `exact` gate only means something on
 the no-think path.
 
+**Cross-checked against YASAKANI's own harness** (`yasakani bench --edit [--think] --json`, in-process,
+so 3-5 % above the HTTP figures above):
+
+| mode | `edit_code` | `edit_jsonl` | `edit_jsonl_long` |
+| :--- | ---: | ---: | ---: |
+| `bench --edit` (no think) | 2,078.1 | 2,267.3 | 2,092.1 |
+| `bench --edit --think` | 904.5 | 1,765.1 | 1,102.4 |
+
+**The number that matters is `tokens_per_pass: 49.56`** (131 passes, 98 wide, 6,493 tokens in
+3.103 s → 23.7 ms/pass). This engine runs **28.7 tokens/pass at 23.9 ms/pass**. The pass times are
+identical; the throughput gap is almost entirely *tokens per pass*, not pass efficiency:
+
+* ours: 28.7 tok / 23.9 ms = 1,195 tok/s, moving ~19 GB of weights per pass (~795 GB/s)
+* theirs: 49.6 tok / 23.7 ms = 2,092 tok/s, moving 11.5 GB per pass (~485 GB/s)
+
+So YASAKANI is *less* byte-efficient here and still 1.7x faster, because it retires ~1.7x more tokens
+per weight pass. **If this engine could emit 50 tokens per pass at its current 24 ms, it would land at
+~2,060 tok/s** — the gap closes without touching a single GEMM.
+
+That is blocked by a deliberate cap: `spec_max_batch = 32` and the comment at
+[engine.zig:1823](../src/engine.zig#L1823) — "B = k + 1 must stay <= 32 so the verify uses the wide GEMV
+path instead of the B>32 prefill GEMM path (measured 2x+ slower per pass, and it also changes the
+greedy token stream)". The wide kernels cover 32 batch rows as `TILES_B=4` x 8, so B > 32 falls off a
+cliff by construction. Raising the cap to ~64 is therefore a kernel project (double `TILES_B` and/or
+threads across the wide GEMV, the decode attention and the GDN in-proj), and it is now the
+best-understood remaining lever in the repo — worth up to +70 % on the copy regime, far more than the
+1-3 % items §1.24 chased.
+
 ---
 
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
