@@ -8,8 +8,12 @@ bench5.py        headline edit_code / edit_jsonl tok/s, 5 alternating runs
 spec_split.py    splits tok/s into draft length x acceptance x pass time
 ab_wide.py       paired A/B of two arms that differ only by environment
 case_sha.py      one case's token-stream hash, for attributing a change
+e2e.py           engine-independent end-to-end tok/s, for cross-engine comparisons
 prof_sum.py      per-kernel ms/pass from an nsys sqlite trace
+prefill_sum.py   where a prefill goes, with ms per 1K prompt tokens
+pass_timeline.py one decode pass as a collapsed kernel sequence
 restart_router.sh  restart the bench router on :38900 (ab_wide.py needs one restart per arm)
+profile_run.sh   nsys wrapper for one CLI generate (stops the router first)
 yasakani_cases.json, prompts/   fixtures (see "Fixtures" below)
 ```
 
