@@ -1055,6 +1055,32 @@ token than YASAKANI — widening it changes nothing. What differs is cost *per p
 count* (0.84 ms/token here vs 0.48 ms/token there), which points at the B-proportional work and at
 YASAKANI's 11.5 GB of weights, not at the verify width.
 
+**Does re-quantising the FP8 group to 4-bit buy the bytes back?** Measured per shape with
+`fmt_probe.cu` (same shape both arms, shipped kernels, B=32):
+
+| shape | FP8 | NVFP4 | time |
+| :--- | ---: | ---: | ---: |
+| q_proj 12288x5120 | 0.045 ms, 1,393 GB/s | 0.036 ms, 989 GB/s | **−21 %** |
+| qkv 10240x5120 | 0.039 ms, 1,362 GB/s | 0.028 ms, 1,044 GB/s | **−27 %** |
+| z_proj 6144x5120 | 0.027 ms, 1,163 GB/s | 0.029 ms, 614 GB/s | +7 % |
+| o_proj 5120x6144 | 0.028 ms, 1,124 GB/s | 0.024 ms, 730 GB/s | −13 % |
+| k/v 1024x5120 | 0.018 ms, 284 GB/s | 0.019 ms, 157 GB/s | +2 % |
+
+Halving the bytes does **not** halve the time: a 4-bit run keeps only ~70 % of the FP8 bandwidth on
+these shapes, and the two smallest ones regress because their ramp/tail is fixed. Summed over a layer
+(full-attn: q+2kv+o = −10 %, GDN: qkv+z+out = −14 %), the 6.05 ms FP8 group would fall to ~5.3 ms —
+**−3.5 % of the pass**, not the ~25 % the byte count suggests.
+
+**So where is the remaining headroom?** The pass moves ~19 GB and takes 23.9 ms; at the 1,300 GB/s the
+GEMMs individually reach, that traffic alone would be 14.6 ms. The other **9.3 ms is the entire
+remaining ceiling (+64 % if it vanished)**, and it is spread thin: attention 4.0, GDN 1.5, the B=8
+small-batch path 2.05, norm 0.3, launch/idle 3.07. That is why every single-lever attempt lands in the
+1-3 % band — there is no concentrated inefficiency left, only a long tail.
+
+Two of those tail items are still unexplained and cheap to look at: why the B=8 small-batch path runs
+~8 launches per pass during copy passes (2.05 ms, 8.6 %) and what the 3.07 ms of launch/idle (13 %)
+actually is.
+
 ---
 
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
