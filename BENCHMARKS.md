@@ -1435,6 +1435,49 @@ the copy row uses a synthetic JSONL source, not the repo's `edit_code` case.
 
 ---
 
+### 1.32 The 256K operating point: capacity is not speed
+
+Capacity was established in §1.31 (ours/YASAKANI 262,144; llama 262,144 with q8 KV; vLLM ~210K
+without speculation). This section asks what happens when the model actually has to use it.
+
+**One ~154K-token prompt (153,965 tokens), 256 output, unique prefix, cold:**
+
+| engine | ctx | TTFT | prefill tok/s | decode | total |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| YASAKANI | 256K | 52.6 s | 2.93 K | **172.3** | 54.1 s |
+| vLLM 0.30 (no spec) | 210K | **45.4 s** | **3.39 K** | 48.1 | 50.7 s |
+| llama.cpp 0.9 (q8 KV) | 256K | 87.5 s | 1.76 K | 47.9 | 93.0 s |
+| llm-engine-5090 | 256K | 111.0 s | 1.39 K | **14.7** | 127.8 s |
+
+**The copy path is what keeps this engine usable at length.** The same 154K context with a ~159K
+verbatim-copy prompt (3,000 JSONL lines) reads:
+
+| engine | TTFT | prefill tok/s | decode |
+| :--- | ---: | ---: | ---: |
+| llm-engine-5090 (copy path) | 112.2 s | 1.41 K | **195.5** |
+| YASAKANI (copy prompt) | 54.9 s | 2.89 K | n/a — generated 12 tokens and stopped |
+
+So the engine's generic decode at 154K is **13x slower than its own copy path** (14.7 vs 195.5) and
+3–12x slower than the other engines' generic decode. Its prefill is the slowest of the four at this
+length (1.39 K tok/s vs 1.76–3.39 K).
+
+Three things follow:
+
+1. **"256K" is a capacity claim, not a speed claim.** At the length that uses the window, this
+   engine is last on generic generation and prefill, and only the copy path is competitive.
+2. **The long-context cost is in attention/prefill, not in weights.** A 154K prefill at 1.39 K tok/s
+   versus 4–6 K tok/s at 4–26 K is superlinear in context, which is the classic attention/KV shape.
+   Decode at 14.7 tok/s is ~68 ms per pass, i.e. one token per pass with attention dominating.
+3. **The drafter does not fire on free text at length.** YASAKANI sustains 172 tok/s on the same
+   prompt because its drafter still proposes; the n-gram copy path has nothing to copy. This is the
+   same split §1.30 measured at 3.5–26K, amplified by context.
+
+Caveats: one run per cell, cold, synthetic filler for the generic rows; YASAKANI's copy row is
+invalid (12 tokens); vLLM at 210K is its ceiling, not 256K; vLLM here runs without speculation
+because wide n-gram does not fit at this length.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
