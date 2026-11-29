@@ -901,8 +901,14 @@ constant; the fault is in a kernel that assumes at most 512 tokens per prefill l
 the chunk size is therefore **not** a tuning knob until every prefill kernel is audited for that
 assumption — which is a different (and larger) job than the experiment implied.
 
-* **`sm89_xmma_gemm` at 223 ms (5.1 %)** is a separate and cheaper lead: cublasLt is choosing a
-  Hopper-generation kernel on sm_120 for some shape.
+* **`sm89_xmma_gemm` at 223 ms (5.1 %)** — resolved, and it is not a fallback. Its launch geometry
+  (grid `(2, 80)`, 256 threads) inverts to `N = ceil(N/256) = 512` (= the prefill chunk) and
+  `M = 80 × 128 = 10,240` = `gdn_conv_dim`, and its call count `1,773 / 48 GDN layers = 37` matches
+  `19,287 / 512 = 37.7` chunks: it is the GDN `in_proj_qkv` FP8 GEMM. `2 · 10240 · 508 · 5120` at
+  126 µs/call is **423 TFLOPS ≈ 50 % of the card's FP8 dense peak**, which is normal for a
+  K=5120 / N≈508 skinny GEMM. Pushing it to 70 % would be worth 1.5 % of prefill. `sm89_xmma` is
+  simply the name of NVIDIA's architecture-portable FP8 kernel family; nothing is mis-selected.
+  Closed with no worthwhile headroom.
 
 ---
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
