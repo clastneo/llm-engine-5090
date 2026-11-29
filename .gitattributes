@@ -1,0 +1,4 @@
+# Keep the measurement harness line-ending stable: these are executed by bash/python directly, and
+# with core.autocrlf=true a fresh checkout would otherwise write CRLF into the shell script.
+bench/*.sh text eol=lf
+bench/*.py text eol=lf
