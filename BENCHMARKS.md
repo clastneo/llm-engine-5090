@@ -887,6 +887,20 @@ So TQ = 32 is the local optimum: it halves KV traffic without doubling the per-b
 Reverted. What is left in attention is structural rather than parametric — sharing one KV head across
 its 6 query heads means staging the KV tile once per block and running 6 QK/PV pipelines against it.
 
+**Rejected: prefill chunk 512 → 1024.** `prefill_chunk_max` (engine.zig) looked like a free parameter —
+the arena sizes all derive from it and no `512` literal is tied to the Qwen prefill in the kernels —
+so doubling it should buy larger GEMM M and half the chunk count (38 → 19), i.e. fewer launches and
+fewer activation-quantise rounds. It does not:
+
+* the greedy stream changed materially (`tok/step` 28.713 → **21.4**, `edit_code` `e938ba660ee3a60b`,
+  `exact 0/5`), so the prefill's hidden states were already wrong;
+* the next request died with `thread panic: CUDA call failed` inside `run_spec_decode_loop`.
+
+The arena did grow as expected (`runtime_vram` 2.19 → 2.39 GiB), so the Zig-side sizing followed the
+constant; the fault is in a kernel that assumes at most 512 tokens per prefill launch. Reverted, and
+the chunk size is therefore **not** a tuning knob until every prefill kernel is audited for that
+assumption — which is a different (and larger) job than the experiment implied.
+
 * **`sm89_xmma_gemm` at 223 ms (5.1 %)** is a separate and cheaper lead: cublasLt is choosing a
   Hopper-generation kernel on sm_120 for some shape.
 
