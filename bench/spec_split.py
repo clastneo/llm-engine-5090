@@ -36,7 +36,7 @@ import time
 import urllib.request
 
 HERE = os.environ.get("LE5090_BENCH_DATA") or os.path.dirname(os.path.realpath(__file__))
-API = os.environ.get("LE5090_API", "http://127.0.0.1:8765/v1")
+API = os.environ.get("LE5090_API", "http://127.0.0.1:38900/v1")
 CLOCK_TARGET = 2700
 CLOCK_MIN = 2400
 WARM_TOKENS = 320

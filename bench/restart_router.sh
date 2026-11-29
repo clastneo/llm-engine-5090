@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Restart the :8765 router with the freshly built binary. Used by ab_wide.py, which needs one router
-# restart per arm, and handy on its own after `zig build`.
+# Restart the benchmark router with the freshly built binary. Used by ab_wide.py, which needs one
+# router restart per arm, and handy on its own after `zig build`.
+#
+# The default port is 38900, not 8765: 8765 belongs to the llama-swap production broker
+# (C:\dev\self_custom_llm\START-ROUTER.cmd) and its backends live at 18100+. Benchmarking on the
+# production port means the two can never run at the same time.
 #
 # Every setting is overridable from the environment, and the child inherits the whole environment on
 # purpose: LE5090_QWEN38_CTX / LE5090_WIDE_MINB / LE5090_SHAPE_LOG are the experiment knobs.
 #
-#   PORT=8765 BIN=/opt/llm-engine-5090/zig-out/bin/llm-engine-5090
-#   PRELOAD=qwen3.8-27b IDLE=1800 LE5090_QWEN38_CTX=65536 ./restart_router.sh
+#   PORT=38900 BIN=/opt/llm-engine-5090/zig-out/bin/llm-engine-5090
+#   PRELOAD=qwen3.8-27b IDLE=1800 ./restart_router.sh
 set -uo pipefail
 
-PORT="${PORT:-8765}"
+PORT="${PORT:-38900}"
 BIN="${BIN:-/opt/llm-engine-5090/zig-out/bin/llm-engine-5090}"
 RUNBIN="${RUNBIN:-/tmp/llm-engine-5090-router-$PORT}"
 LOG="${LOG:-/var/log/llm_router_$PORT.log}"

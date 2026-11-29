@@ -32,7 +32,7 @@ import time
 import urllib.request
 
 HERE = os.environ.get("LE5090_BENCH_DATA") or os.path.dirname(os.path.realpath(__file__))
-API = os.environ.get("LE5090_API", "http://127.0.0.1:8765/v1")
+API = os.environ.get("LE5090_API", "http://127.0.0.1:38900/v1")
 RESTART = os.environ.get("LE5090_RESTART_SCRIPT", os.path.join(HERE, "restart_router.sh"))
 MODEL = os.environ.get("LE5090_MODEL", "qwen3.8-27b")
 CLOCK_TARGET = 2700

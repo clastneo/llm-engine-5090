@@ -19,7 +19,7 @@ import sys
 import urllib.request
 
 HERE = os.environ.get("LE5090_BENCH_DATA") or os.path.dirname(os.path.realpath(__file__))
-API = os.environ.get("LE5090_API", "http://127.0.0.1:8765/v1")
+API = os.environ.get("LE5090_API", "http://127.0.0.1:38900/v1")
 MODEL = os.environ.get("LE5090_MODEL", "qwen3.8-27b")
 
 case = sys.argv[1] if len(sys.argv) > 1 else "edit_code"

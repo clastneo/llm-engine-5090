@@ -9,7 +9,7 @@ spec_split.py    splits tok/s into draft length x acceptance x pass time
 ab_wide.py       paired A/B of two arms that differ only by environment
 case_sha.py      one case's token-stream hash, for attributing a change
 prof_sum.py      per-kernel ms/pass from an nsys sqlite trace
-restart_router.sh  restart :8765 (ab_wide.py needs one restart per arm)
+restart_router.sh  restart the bench router on :38900 (ab_wide.py needs one restart per arm)
 yasakani_cases.json, prompts/   fixtures (see "Fixtures" below)
 ```
 
@@ -68,6 +68,13 @@ Windows desktop.
 
 A CLI `generate` run does not load the ablation, which is why traces captured that way read slightly
 below the router's tok/s. Kernel shapes are unaffected.
+
+## Ports
+
+The benchmark router runs on **:38900**, deliberately away from production. `:8765` belongs to the
+llama-swap broker (`C:\dev\self_custom_llm\START-ROUTER.cmd`) whose backends start at 18100, so
+benchmarking on 8765 would make the two configurations mutually exclusive. Override with
+`PORT=` for `restart_router.sh` and `LE5090_API=` for the Python harnesses.
 
 ## Not here
 
