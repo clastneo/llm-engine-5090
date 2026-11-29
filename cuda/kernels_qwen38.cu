@@ -2041,8 +2041,16 @@ q38_lm_head_stage2_sample_kernel(
     int lane = tid & 31;
     int warp = tid >> 5;
 
+    // One entry per lm_head block. LM_HEAD_BLOCKS may exceed blockDim.x, so fold the tail in with
+    // the same max-with-lowest-index rule used by the warp/shared reduction below; that rule is
+    // associative and commutative, so the argmax is identical to a single linear scan.
     float v = scratch_val[(size_t)b * LM_HEAD_BLOCKS + tid];
     int32_t idx = scratch_idx[(size_t)b * LM_HEAD_BLOCKS + tid];
+    for (int i = tid + blockDim.x; i < LM_HEAD_BLOCKS; i += blockDim.x) {
+        float nv = scratch_val[(size_t)b * LM_HEAD_BLOCKS + i];
+        int32_t ni = scratch_idx[(size_t)b * LM_HEAD_BLOCKS + i];
+        if (nv > v || (nv == v && ni < idx)) { v = nv; idx = ni; }
+    }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xffffffff, v, off);

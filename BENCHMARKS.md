@@ -804,6 +804,27 @@ Reverted. The remaining NVFP4 gap (`725` vs the `~1,300 GB/s` the FP8 shapes rea
 scale request count, so the next place to look is what §1.23 already ruled in: the fixed per-block
 ramp/tail cost, which 4-bit weights make twice as visible as FP8 because they move half the bytes.
 
+**f) Three further attempts on the same 725 GB/s gap, all rejected.** After (e), three cheap
+explanations were measured on the same paired harness; every one is bit-identical and every one is
+neutral or worse:
+
+| change | paired pass ratio (3 pairs, clock gated) | verdict |
+| :--- | :--- | :--- |
+| `LM_HEAD_BLOCKS` 1024 → 3072 (more blocks, ~16/SM instead of ~6) | `1.008` (`1.053 / 0.982 / 1.008`) | occupancy is not the limit |
+| lm_head tile order: block-contiguous sweep instead of grid-stride | `1.023` (`1.023 / 1.001 / 1.025`) | interleaved streams are *better* |
+| NVFP4 scale smem staging (e) | `0.995` | issue slots, not bandwidth |
+
+Raising `LM_HEAD_BLOCKS` does require the stage-2 reduction to fold `LM_HEAD_BLOCKS / blockDim.x`
+entries per thread; that guard is now in `q38_lm_head_stage2_sample_kernel` (a no-op at the shipped
+1024, so a future bump cannot silently truncate the argmax).
+
+Taken together with §1.17 (16-row tiling, neutral), §1.22 (64-row, 40 % slower) and §1.23 (row stride
+falsified), the decode pass now has five separate falsifications pointing the same way: **it is at the
+memory system's limit and the usual levers do not move it.** Note also that re-quantizing the FP8
+weights to NVFP4 would *not* rescue this: halving the bytes of the 6.05 ms FP8 group only pays off
+against the 1,380 GB/s those shapes reach, and a 4-bit version would run at the 725 GB/s ceiling —
+`8.3 GB / 1380 = 6.0 ms` becomes `4.15 GB / 725 = 5.7 ms`, a 5 % win for a model-quality change.
+
 ---
 
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
