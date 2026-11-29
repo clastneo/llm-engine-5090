@@ -984,10 +984,29 @@ That is blocked by a deliberate cap: `spec_max_batch = 32` and the comment at
 [engine.zig:1823](../src/engine.zig#L1823) — "B = k + 1 must stay <= 32 so the verify uses the wide GEMV
 path instead of the B>32 prefill GEMM path (measured 2x+ slower per pass, and it also changes the
 greedy token stream)". The wide kernels cover 32 batch rows as `TILES_B=4` x 8, so B > 32 falls off a
-cliff by construction. Raising the cap to ~64 is therefore a kernel project (double `TILES_B` and/or
-threads across the wide GEMV, the decode attention and the GDN in-proj), and it is now the
-best-understood remaining lever in the repo — worth up to +70 % on the copy regime, far more than the
-1-3 % items §1.24 chased.
+cliff by construction.
+
+**But the naive version of this was already tried and failed (§1.12).** Raising `spec_max_batch = 65`
+merely *re-routes* the verify through the `cublasLt` prefill GEMMs: ~79 ms/pass, a diverging token
+stream (different GEMM numerics) and 614 tok/s — reverted. So "raise the cap" on its own is a known
+dead end; §1.12 closed with exactly the prescription this section reaches: a wide verify that reads the
+weights once *while keeping the decode-path numerics* — i.e. extend the fused TC kernels to 64 batch
+rows per weight tile rather than switching path. **That variant has not been tried.**
+
+Two things keep the expectation honest:
+
+* The stream divergence in §1.12 came from the `cublasLt` fallback, not from batch width. Per-token dot
+  products are ordered by the per-warp k partition, and this session showed that widening the row tile
+  leaves them bit-identical (prefill `TQ` 16 → 32 reproduced `a4ac54f14c9f11ed`), so a TILES_B extension
+  has a plausible bit-exact path.
+* The same session also showed the risk: `TQ = 64` with 8 warps lost 35 % to register pressure and
+  occupancy. Doubling `TILES_B` in the wide GEMV doubles the per-thread accumulator, so this may hit the
+  same wall.
+
+Net: worth attempting, upside ~+70 % on the copy regime, but treat it as an untested hypothesis with a
+known occupancy failure mode next door — not a measured win. §1.12's own numbers are also partly stale:
+it recorded ~45 ms/pass at 630–650 tok/s, and Waves 20–22 have since halved the pass to ~24 ms at
+1,195 tok/s.
 
 ---
 
