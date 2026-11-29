@@ -598,7 +598,12 @@ pub fn handle_chat_body(
         }
         _ = w.put_byte(']');
     }
-    _ = w.put_fmt("}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tps\":{d:.2}}}}}", .{
+    // Speculative-decode accounting. mtp_avg is tokens emitted per verify pass; spec_drafted/steps is
+    // the average draft length actually used and accepted/drafted the exact-match takeover rate.
+    // Together they split "tok/s" into (draft length) x (acceptance) x (pass time), which is what the
+    // decode tuning decisions need - none of it is visible from tok/s alone.
+    const mtp_avg: f64 = if (res.spec_steps > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_steps)) / @as(f64, @floatFromInt(res.spec_steps)) else 1.0;
+    _ = w.put_fmt("}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tps\":{d:.2},\"spec_steps\":{d},\"spec_drafted\":{d},\"spec_accepted\":{d},\"mtp_avg\":{d:.3}}}}}", .{
         finish_reason,
         prompt_len,
         res.tokens_generated,
@@ -607,6 +612,10 @@ pub fn handle_chat_body(
         res.prefill_ms,
         res.decode_ms,
         if (res.decode_ms > 0.0) @as(f64, @floatFromInt(res.tokens_generated)) / (res.decode_ms / 1000.0) else 0.0,
+        res.spec_steps,
+        res.spec_drafted,
+        res.spec_accepted,
+        mtp_avg,
     });
     send_http(cfd, "200 OK", "application/json", w.slice());
 }
