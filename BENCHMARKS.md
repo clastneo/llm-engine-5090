@@ -922,6 +922,49 @@ assumption — which is a different (and larger) job than the experiment implied
   Closed with no worthwhile headroom.
 
 ---
+
+### 1.26 Cross-engine comparison: llm-engine-5090 vs YASAKANI (same model, thinking on/off)
+
+YASAKANI (Windows-native, `C:\Users\clast\Documents\YASAKANI`, `.yskn` container) serves the same
+Qwen3.8-27B and shares this repo's case set, so the two are directly comparable. Protocol: same
+`yasakani_cases.json` prompts, greedy, the case's own `max_tokens`, **end-to-end wall-clock tok/s**
+(engine-independent `e2e.py`), 3 runs, median. Each server needs a different no-think switch and
+getting it wrong invalidates the comparison:
+
+* llm-engine-5090 — `reasoning_effort: "none"` / `"medium"`; reasoning comes back in a separate
+  `reasoning_content` field and is counted in `completion_tokens`.
+* YASAKANI — `chat_template_kwargs: {"enable_thinking": false}`. It **answers HTTP 400 to
+  `reasoning_effort`** and **thinks by default**; with thinking left on its `completion_tokens`
+  nearly doubles (hidden reasoning stripped from `content`), which is what made a first naive pass
+  read 5,977 tokens for a 2,854-token answer.
+
+| engine | case | thinking OFF | thinking ON | exact (OFF) |
+| :--- | :--- | ---: | ---: | ---: |
+| llm-engine-5090 | `edit_jsonl` | 1,194.7 tok/s | 1,075.2 | 3/3 |
+| llm-engine-5090 | `edit_code` | 1,127.7 tok/s | 655.1 | 3/3 |
+| YASAKANI | `edit_jsonl` | **2,159.3 tok/s** | 1,211.2 | 3/3 |
+| YASAKANI | `edit_code` | **2,014.3 tok/s** | 880.7 (truncated) | 0/3, `sim 0.9998` |
+
+Three caveats decide how much the table means:
+
+1. **Different precision.** YASAKANI's quality model is an 11.52 GB `.yskn` (~3.4 bpw over 27 B) while
+   this engine ships ~19 GB (NVFP4 MLP + lm_head, FP8 attention). Nearly 1.7x less weight traffic per
+   pass explains most of the gap, and that is a quality decision rather than a kernel one.
+2. **Thinking budgets are not equal.** At "on" YASAKANI's default reasoning is far more verbose —
+   `reasoning_tokens` 3,121 for `edit_jsonl` against this engine's ~191 at `medium` — so the ON column
+   compares "thinking enabled at each engine's default", not equal effort.
+3. **`edit_code` with thinking on is not a speed comparison for YASAKANI**: 6,713 reasoning tokens plus
+   a 4.7 K-token answer overflow `max_tokens`, so all three runs truncate (`sim 0.4603`).
+
+With thinking **off** this engine reproduces the expected text exactly on both cases; YASAKANI matches
+`edit_jsonl` exactly and is one token off on `edit_code` (`sim 0.9998`). With thinking **on**, this
+engine's own `edit_code` answer shifts by one token too, so the `exact` gate only means something on
+the no-think path.
+
+---
+
+### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
+
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
 `q38_full_attn_prefill_tiled_kernel` (the 16 full-attention layers) ran **5.6 s of the 8.0 s
 prefill (72%)** — QK^T softmax and P·V were computed in **scalar FP32 per KV token**
