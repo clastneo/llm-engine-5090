@@ -669,16 +669,54 @@ wastes half its MMA work when B<TILES_B*8. Knob kept as `LE5090_WIDE_MINB` (defa
 question stays answerable without a second build.
 
 **Measurement protocol required from here on.** `nvidia-smi -lgc` is rejected on this GeForce + WSL
-("Unknown Error"), so the GPU idles at ~550 MHz and the first work after idle runs 4–5x slow; on top
-of that two outside GPU clients (Wallpaper Engine, ComfyUI) make single measurements wander by up to
-**2.6x**. The `±3 %` figure quoted in §3 was measured on a quiet box and is not reproducible now.
-Any `<= 5 %` claim must use alternating A/B/A/B arms with a router restart per arm and the median of
-per-pair ratios (`ab_wide.py`); three pairs reproduce to `±2 %`. Absolute numbers additionally need
-`spec_split.py`'s clock gate (warm up until SM clock `>= 2700 MHz`, flag rows measured below
-`2400 MHz`).
+("Unknown Error"), so the GPU idles at ~550 MHz and the first work after idle runs 4–5x slow — a
+clock gate (warm up until SM clock `>= 2700 MHz`, flag rows measured below `2400 MHz`) is mandatory in
+any absolute-number run. On top of that, outside GPU clients make single measurements wander: with
+ComfyUI and Wallpaper Engine active, the same case measured `22.8 → 59.2 ms/pass` (2.6x) across runs
+of the same binary. The `±3 %` figure quoted in §3 was measured on a quiet box.
+
+Once those two clients are idle the same suite reproduces to **`±1 %`** (three runs, all rows at
+`2955–2992 MHz`):
+
+| case | draft/pass | acceptance | tok/pass | pass | tok/s | spread |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `edit_code`, 32-wide copy | 29.18 | 0.955 | 28.88 | 24.4 ms | 1,182 | 24.2–24.6 ms |
+| large-context code edit | 29.33 | 0.917 | 27.88 | 25.5 ms | 1,096 | 25.2–25.5 ms |
+| open-ended, 400-byte prompt | 8.23 | 0.445 | 4.67 | 18.8 ms | 248 | 18.8–18.9 ms |
+| prose, 400-byte prompt | 7.00 | 0.185 | 2.29 | 18.5 ms | 124 | 18.5–18.6 ms |
+
+So the arm count can drop to 3 for `>= 2 %` effects and drop to 1 run per arm for the pass-time
+regime, but a `<= 2 %` claim still wants the alternating A/B form. Absolute numbers additionally
+need the clock gate.
 
 `spec_steps / spec_drafted / spec_accepted / mtp_avg` are now returned in the HTTP `timings` object,
 which is what makes the draft-length / acceptance / pass-time split observable at all.
+
+**d) Where the resident VRAM goes (and why the desktop glitches).** `kv_layer_data_bytes(max_seq)` /
+`kv_layer_scale_bytes(max_seq)` size the KV cache for the **full** `--ctx`, up front, never for the
+context actually used: 16 full-attention layers x K+V x 4 KV heads x (`head_dim/2` for q4) plus
+scales = **~20 KiB per token of max_seq**. Measured `runtime_vram` at load:
+
+| ctx | KV + runtime | resident total | free of 32.6 GB |
+| ---: | ---: | ---: | ---: |
+| 32,768 | 1.53 GiB | — | — |
+| 65,536 | 2.19 GiB | 24.0 GiB | 8.4 GiB |
+| 131,072 | 3.58 GiB | — | — |
+| 262,144 | 6.18 GiB | 28.1 GiB | 4.4 GiB |
+
+Resident total = weights arena 16.81 GiB + DFlash2 1.82 GiB + KV/runtime + ~2.6 GiB of CUDA context
+and workspaces. It does **not** grow with use: 16 heavy iterations added 296 MiB, a 20K-token prefill
+*reduced* it by 240 MiB. WSL2 puts no per-process VRAM cap on the GPU and `nvidia-smi` reports
+`used_memory [N/A]` for WSL clients, so a full-context reservation plus any outside GPU client
+(ComfyUI, Wallpaper Engine, browser) leaves the desktop compositor under ~1 GiB, at which point the
+driver pages VRAM back over PCIe and the whole desktop stalls. At `ctx=262144` the query above also
+forces `embed_on_host` (router.zig: `r.embed_on_host or r.ctx > 131072`), which is why the arena
+shows 16.81 GiB there but 19.17 GiB in a CLI run with a small ctx — dropping ctx without also
+pinning `embed_host=1` gives back 2.4 GiB of that saving.
+
+`/opt/bench5090/restart_router_ctx.sh <ctx>` starts the router with an explicit route so ctx and
+`embed_host` are both pinned. Note `/v1/router/config {"ctx":N}` is accepted while a slot is live but
+answers `reloaded:false` — the slot has to be re-loaded for the new KV reservation to take effect.
 
 ---
 
