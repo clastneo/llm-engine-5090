@@ -1331,6 +1331,56 @@ test); vLLM's MTP acceptance varies run to run on random data, hence the 61–97
 
 ---
 
+### 1.30 Clean-state audit: prefix cache inflated every e2e number; the ranking is unchanged
+
+> Supersedes the e2e columns of §1.27/§1.28 (and the warm YASAKANI rows): those runs reused a
+> prefix cache, so their TTFT was a cache hit, not a prefill. Decode-only numbers are unaffected.
+
+Method: every request carries a unique nonce in the system message, so the server's prefix cache
+cannot match. Same cases, same 4.7 K output, greedy, thinking off, clocks 2,962–2,977 MHz. Each
+engine was measured cold (unique nonce), then warm (same nonce again), on the same process.
+
+| engine | cold TTFT | warm TTFT | cold e2e | warm e2e | cache inflation |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| llm-engine-5090 | 910–935 ms | 72 ms | **985–999** | 1,214 | +23 % |
+| YASAKANI | 1,021 ms | 86 ms | **1,477** | 2,099 | +42 % |
+| vLLM 0.30 · n-gram ×32 | 508–1,381 ms | 92 ms | **654–770** | 839 | +9–28 % |
+| llama.cpp 0.9 · n-gram-simple | 1,281 ms | 95 ms | **543** | 636 | +17 % |
+
+(vLLM's first cold request paid a one-time Triton JIT: 1,381 ms; the second cold request 508 ms.)
+
+**Clean copy ranking (4.8 K prompt → 4.7 K output):** YASAKANI 1,477 > this engine 985–999 >
+vLLM 770 > llama.cpp 543. The order does not change, but the absolute numbers drop 9–42 % and the
+gaps narrow: this engine is 1.3x vLLM (was 1.5x) and 1.8x llama.cpp (was 1.9x).
+
+Decode itself is cache-independent, as it should be: this engine read 1,225–1,237 tok/s on the
+nonce runs, matching its gated `bench5` 1,184–1,227 and the per-pass accounting (28.7 tokens /
+23.6 ms). The cache moves TTFT only — 910 ms of prefill at 4.8 K, 72 ms on a hit.
+
+**Long-context, unique prefix, 256 output (generic, so no copy path):**
+
+| prompt tokens | this engine | llama.cpp | vLLM n-gram ×32 |
+| :--- | ---: | ---: | ---: |
+| 3.5 K | **115.8** tok/s, TTFT 804 ms | 74.7, TTFT 906 ms | 35.1, TTFT 397 ms |
+| 12 K | **93.1**, TTFT 2,135 ms | 72.2, TTFT 2,977 ms | 35.9, TTFT 883 ms |
+| 26 K | **65.6**, TTFT 6,053 ms | — (16 K ctx) | — (16 K ctx) |
+
+So the answer to "what happens with more than a few KB" is two-sided:
+
+* **Prefill** stays comfortable: 4.3–5.6 K tok/s on this engine out to 26 K (6.1 s for a 25.8 K
+  prompt), and vLLM is fastest (8.8–11.7 K tok/s).
+* **Generic decode degrades with context** on this engine: 116 → 93 → 66 tok/s from 3.5 K to 26 K,
+  because attention/GDN work grows per pass. llama.cpp is flat (75 → 72) but starts lower; vLLM's
+  wide n-gram collapses to 35 because it verifies 32 mostly-rejected drafts on every pass.
+* The **copy path at 26 K is not measured here**. Its advantage is tokens per pass, and the
+  per-pass attention cost at 26 K is the open question for a 256 K product claim.
+
+Practical reading: the first turn of an agent session pays 0.9 s of prefill at 4.8 K; later turns
+that share a prefix pay ~0.07 s. Both are worth reporting, but a "clean state" comparison must use
+the cold column, and this section is that column.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
