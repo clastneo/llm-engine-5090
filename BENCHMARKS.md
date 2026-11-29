@@ -1097,54 +1097,81 @@ attention/GDN that scale with the batch.
 
 ---
 
-### 1.27 Cross-engine round 2: vLLM 0.30 on the same NVFP4 checkpoint, and why Strata cannot run it
+### 1.27 Cross-engine round 2: vLLM 0.30 on the same NVFP4 checkpoint (corrected)
 
-§1.26 compared YASAKANI on the same Qwen3.8-27B. This round adds **vLLM 0.30.0** on *the exact
-checkpoint this engine loads* (`/opt/models/qwen38-27b-nvfp4`, modelopt `MIXED_PRECISION`: FP8
-attention + NVFP4 MLP, 20.42 GiB) and records why **Strata** has no row.
+> **Correction, same day.** The first version of this section reported vLLM at 128 tok/s (MTP ×3)
+> and 265 tok/s (n-gram ×8), and concluded a 9x decode gap. Both numbers were **my configuration,
+> not vLLM's ceiling**: MTP ×3 caps a pass at 4 tokens, and an 8-token n-gram draft makes a 9-token
+> pass, which falls outside vLLM's FP4 autotune buckets (1, 2, 4, 8, 16, 32, …) and logs
+> `No tuned config covers fp4_gemm input_shapes=((9, …))`. Re-run at the bucket-aligned widths 16
+> and 32, vLLM reaches 447 and 707–824 tok/s. **The 9x claim is withdrawn.** At comparable pass
+> width the gap is 1.3–1.5x.
 
-Protocol unchanged: `bench/e2e.py`, `yasakani_cases.json`, greedy, each engine's own no-think
-switch, 3 runs, median. No-think switches: ours `reasoning_effort:"none"`, YASAKANI
-`chat_template_kwargs.enable_thinking=false`, vLLM `chat_template_kwargs.enable_thinking=false`.
-GPU clocks were verified during the vLLM runs (2,992 MHz, 72–92 % util, ~300 W), so the numbers are
-not the cold-clock artifact §1.26 warns about. e2e has no clock gate, so the **first** run of each
-set is cold and the median is the warm figure (our first runs read 919 / 979, YASAKANI 1,387).
+Same model file as this engine (`/opt/models/qwen38-27b-nvfp4`, modelopt `MIXED_PRECISION`: FP8
+attention + NVFP4 MLP, 20.42 GiB), served by vLLM 0.30.0 from Unsloth Studio's engine venv (WSL
+distro `Unsloth-Engines-91005ee7`). Protocol unchanged: `bench/e2e.py`, `yasakani_cases.json`,
+greedy, each engine's own no-think switch, median of the warm runs. GPU clocks were sampled during
+every arm: vLLM 2,992–3,007 MHz at 70–86 % util / 292–330 W; this engine 2,962–2,977 MHz at 99 % /
+507–538 W.
 
-| engine | weights | ctx | `edit_code` | `edit_jsonl` | exact (code / jsonl) |
+| engine / spec | weights | ctx | `edit_code` | `edit_jsonl` | exact |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **llm-engine-5090** | 19 GB (NVFP4 MLP + FP8 attn) | 256K Q4 KV | **1,146.2** | **1,184.0** | 3/3 / 3/3 |
-| YASAKANI | 11.5 GB `.yskn` | 256K int8 KV | **1,957.4** | **2,186.7** | 0/3 (`sim 0.9998`) / 3/3 |
-| vLLM 0.30 · MTP ×3 | 20.4 GB (same file as ours) | 16K | 128.0 | 139.6 | 3/3 / 3/3 |
-| vLLM 0.30 · n-gram ×8 | 20.4 GB (same file as ours) | 16K | 264.5 (n=2) | — | 0/2 (`sim 0.9993`) |
+| **llm-engine-5090** (copy path) | 19 GB | 256K Q4 | **1,146–1,250** | **1,184** | 3/3 |
+| YASAKANI | 11.5 GB | 256K int8 | **1,957 / 2,048** | **2,187** | 0/3 (`sim .9998`) / 3/3 |
+| vLLM · MTP ×3 | 20.4 GB | 16K | 128 / 140 | — | 3/3 |
+| vLLM · n-gram ×8 | 20.4 GB | 16K | 265 | — | 0/2 (`sim .9993`) |
+| vLLM · n-gram ×16 | 20.4 GB | 16K | **447** (401–493) | — | 0/2 (`sim .9981`) |
+| vLLM · n-gram ×32 | 20.4 GB | 16K (`util .93`) | **707** (590–824) | — | 0/2 (`sim .9981`) |
 
-Decode-only headline for our engine this session, for continuity with §1.24: `bench5.py -n 5`
-reads `edit_code` **1,169.9** median (mean 1,170.4), `edit_jsonl` **1,219.4** (mean 1,220.1),
-prefill 821 ms / 468 ms, exact 5/5, cold 0.
+This engine's own gated `bench5.py -n 5` on the same afternoon: `edit_code` **1,183.9** median
+(mean 1,206, range 1,180–1,291), `edit_jsonl` **1,227.2** (mean 1,243), prefill 769 / 482 ms,
+exact 5/5, cold 0. The e2e rows above are the same engine through HTTP: 1,146 in the first
+session, 1,250 in the re-check. The ±9 % spread is why e2e numbers are quoted as ranges and the
+gated bench5 figure is the headline.
 
-**The pass decomposition explains all of it — again.** vLLM's own counters (`SpecDecoding metrics`)
-give the missing column:
+**The pass decomposition, now at matched widths:**
 
-| engine | tokens/pass | pass time | decode tok/s | pass bandwidth (weights / pass) |
-| :--- | ---: | ---: | ---: | ---: |
-| YASAKANI (§1.26, their harness) | 49.56 | 23.7 ms | 2,092 | ~485 GB/s (11.5 GB) |
-| llm-engine-5090 | 28.71 | 23.9 ms | 1,195 | ~795 GB/s (19 GB) |
-| vLLM · n-gram ×8 | 8.1–8.8 | ~30 ms | 265 | ~680 GB/s (20.4 GB) |
-| vLLM · MTP ×3 | **4.00** (acceptance 100 %) | 30.8 ms | 130 | ~660 GB/s (20.4 GB) |
+| engine | tokens/pass | pass time | decode tok/s | note |
+| :--- | ---: | ---: | ---: | :--- |
+| YASAKANI | 49.56 | 23.7 ms | 2,092 | 11.5 GB weights |
+| llm-engine-5090 | 28.71 | 23.6 ms | 1,216 | 19 GB weights; 164 steps, 4,545/4,772 accepted |
+| vLLM · n-gram ×32 | 24.87 | 30.2 ms | 824 | 32-wide is the KV ceiling here |
+| vLLM · n-gram ×16 | 14.19 | 29.5–31.7 ms | 447 | |
+| vLLM · n-gram ×8 | 8.10–8.86 | ~30 ms | 265 | 9-token pass, outside autotune buckets |
+| vLLM · MTP ×3 | 4.00 | 30.8 ms | 130 | acceptance 100 %, but 4 tokens per pass |
 
-vLLM's MTP drafts are *perfect* on this copy workload (mean acceptance length 4.00, per-position
-1.000/1.000/1.000) and it is still 9x slower than this engine, because 3 speculative tokens cap the
-pass at 4 tokens and its own warning applies: `num_speculative_tokens > 1` runs the MTP layer
-multiple times **sequentially**. The pass costs ~30 ms for 4 tokens (7.7 ms/token) versus our 23.9 ms
-for 28.7 (0.83 ms/token). Its own n-gram proposer widens the pass to ~8.7 tokens at the *same* ~30 ms
-and lands at 265 tok/s — which is the cleanest confirmation yet that **on copy workloads the lever is
-tokens per weight pass, not kernel micro-efficiency**.
+Two things follow, and the first one is the correction:
 
-**Prefill is the one place vLLM wins.** Cold-prefix TTFT for the 4,769-token `edit_code` prompt:
-vLLM **0.562 s** (unique prefix, measured with a nonce system message), ours **0.82 s** cold
-(`bench5` prefill mean; 3,724 ms at 19.3K). With a warm prefix both are far lower (ours 0.103 s,
-vLLM 0.213 s) so warm TTFT says nothing. vLLM's first request after start also paid a one-time
-Triton JIT (~10 s); that is warm-up, not steady state. Its prefill stack is FlashInfer FP8/NVFP4
-scaled-MM + FlashAttention-2, and closing our ~1.5x gap there is a separate, plausible work item.
+1. **vLLM's width is a config choice, and it scales almost linearly.** The same ~30 ms pass retires
+   4, 9, 14, 25 tokens depending on the spec setting; throughput follows 130 → 265 → 447 → 824.
+   Nothing in vLLM's kernels prevents a wide pass.
+2. **At matched width, the remaining gap is pass cost, not width.** 24.9 tokens / 30.2 ms (vLLM)
+   versus 28.7 / 23.6 ms (ours): 1.28x more time per pass and 1.15x fewer tokens, i.e. **~1.47x**.
+   vLLM also runs at 70–86 % util where this engine runs at 99 %, so most of its extra pass time is
+   inter-step scheduling/bookkeeping, not a slow kernel. That is the same shape of finding as
+   §1.26, but the magnitude is 1.3–1.5x, not 9x.
+
+**What the 9x mistake was.** MTP ×3 is vLLM's default *for this model*, and it is the single worst
+configuration on a copy workload: acceptance is perfect (mean acceptance length 4.00) yet the pass
+carries only 3 speculative tokens, and vLLM's own warning applies — `num_speculative_tokens > 1`
+runs the MTP layer several times sequentially. The 8-token n-gram arm then landed on a 9-token
+shape that misses every autotune bucket, adding a further penalty. Neither is a fair proxy for the
+engine.
+
+**Quality is not neutral at the wide settings.** n-gram ×16 and ×32 both change the greedy stream
+(`gen 4,691` versus the expected `4,708`, `sim .9981`, exact 0/2). That is the same effect §1.12
+recorded for our own B>32 path: widening the verify batch changes GEMM numerics. So the 824 tok/s
+row is a *speed* ceiling, not a drop-in configuration.
+
+**Prefill is still vLLM's win.** Cold-prefix TTFT for the 4,769-token `edit_code` prompt: vLLM
+**0.562 s** (unique prefix, nonce system message) versus ours **0.77–0.82 s** warmed (bench5
+prefill; 1.20 s if the card is still at idle clocks). Warm-prefix TTFT is not comparable (ours
+0.103 s, vLLM 0.213 s). vLLM's first request after start also pays a one-time Triton JIT (~10 s).
+
+**32 is the KV ceiling at this card and context.** vLLM's hybrid Mamba/attention cache costs
+~0.2 GiB per speculative slot at 16K (`--mamba-cache-mode align` is forced by prefix caching), so
+32-wide needs 6.74 GiB and fits only at `--gpu-memory-utilization 0.93`; 64-wide would need roughly
+13 GiB and does not fit. This engine holds 256K in 6.18 GiB because its KV is Q4.
 
 **Strata has no same-model row.** Its Qwen path supports **Qwen3.8-Flash-Next** (MoE) and
 **Qwen3.6-35B-A3B**, not this `Qwen3_5ForConditionalGeneration` 27B hybrid. `strata models import
@@ -1153,34 +1180,31 @@ scaled-MM + FlashAttention-2, and closing our ~1.5x gap there is a separate, pla
 > `this model type is not supported by the Strata engine (add it as a Custom model API with
 > llama-server instead); this is not a model size Strata knows.`
 
-A Strata row would therefore be a **different model**: its smallest Qwen3.8-Flash-Next pack is
-IQ2_XS at 68 GB (39.2 GB RAM+VRAM, ~74 GB including drafter and vision), which is a multi-hour
-download and a CPU/GPU split on this 32 GB card. Comparing that to Qwen3.8-27B at 19 GB would
-measure the model, not the engine, so it is deliberately not in the table.
+A Strata row would be a different model: its smallest Qwen3.8-Flash-Next pack is IQ2_XS at 68 GB
+(39.2 GB RAM+VRAM, ~74 GB including drafter and vision). Comparing that to Qwen3.8-27B at 19 GB
+would measure the model, not the engine.
 
-**Reproduction notes (vLLM 0.30 on this box).** The Unsloth Studio engine venv
-(`/opt/unsloth/engines/vllm/env-753ac5d4d57c4e089323128ea1603709`, WSL distro
-`Unsloth-Engines-91005ee7`) needs four fixes before it will start, each of which failed once:
+**Reproduction notes (vLLM 0.30 on this box).** The venv needs four fixes, each of which failed
+once:
 
 1. `MAX_JOBS=1` — the FlashInfer JIT launched 10 parallel `nvcc` jobs and WSL's 30 GB OOM-killed
    them (`exit 137`).
 2. `LIBRARY_PATH=/usr/lib/wsl/lib` — `libcuda.so` exists only there, and the venv's CUDA has no
    `lib64/stubs`; add `libcublas.so` → `libcublas.so.13` and `libcublasLt.so` → `libcublasLt.so.13`
-   symlinks under `cuda/lib64` for the same reason.
+   symlinks under `cuda/lib64`.
 3. `--gpu-memory-utilization 0.91 --max-model-len 16384 --max-num-seqs 1` — at 256 `max_num_seqs`
-   the Mamba cache (58 blocks) is smaller than the graph capture needs; at 32K ctx the KV cache ran
-   out after graphs.
+   the Mamba cache (58 blocks) cannot cover graph capture; at 32K the KV cache does not fit.
 4. `--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,32,64]}'` — the default 51 sizes
    cost 12 min of capture and ~2 GiB; 7 sizes capture in 5 s.
 
-Command used (MTP arm; swap `--speculative-config` for the n-gram arm):
+Command used for the widest arm (the 16-wide arm differs only in the spec JSON):
 
 ```
 MAX_JOBS=1 LIBRARY_PATH=/usr/lib/wsl/lib \
 vllm serve /opt/models/qwen38-27b-nvfp4 --served-model-name qwen3.8-27b \
-  --max-model-len 16384 --gpu-memory-utilization 0.91 --max-num-seqs 1 \
+  --max-model-len 16384 --gpu-memory-utilization 0.93 --max-num-seqs 1 \
   --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,32,64]}' \
-  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+  --speculative-config '{"method":"ngram","num_speculative_tokens":31,"prompt_lookup_max":32,"prompt_lookup_min":2}'
 ```
 
 ---
