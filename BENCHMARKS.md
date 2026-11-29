@@ -1381,6 +1381,60 @@ the cold column, and this section is that column.
 
 ---
 
+### 1.31 Same-context test: 256K is not available to every engine on this card, and the long-copy lead changes hands
+
+All four serve the **same Qwen3.8-27B** (`qwen3_5`): this engine and vLLM read the identical NVFP4/FP8
+safetensors, llama.cpp a Q4_K_M GGUF, YASAKANI its `.yskn`. What is *not* identical on a 32 GB card
+is how much context each can hold:
+
+| engine | max ctx here | KV cost | evidence |
+| :--- | ---: | :--- | :--- |
+| llm-engine-5090 | **262,144** | 6.18 GiB Q4 | running config |
+| YASAKANI | **262,144** | 5.5 GiB int8 | running config |
+| llama.cpp 0.9 | **262,144** (q8_0 KV) | 27.6 GB total VRAM | `-c 262144 --cache-type-k q8_0 --cache-type-v q8_0` loaded |
+| vLLM 0.30 | **~210,112** no spec / **~35,872** with 32-wide n-gram | fp8 KV | 256K fails: 8.33 GiB needed vs 6.73 available; at 210K with 32-wide: 12.16 GiB needed |
+
+So "give everyone 256K" is not possible: vLLM stops at ~210K without speculation and ~36K with the
+wide n-gram that made it competitive; llama.cpp reaches 256K only by quantising its KV cache. This
+engine and YASAKANI hold 256K as shipped.
+
+**Common 32K context, one ~22.3K-token prompt, 256 output, unique prefix (cold):**
+
+| engine | max ctx | TTFT | decode |
+| :--- | ---: | ---: | ---: |
+| YASAKANI | 256K | 4,478 ms | **234.3 tok/s** |
+| llm-engine-5090 | 256K | 5,308 ms | 69.5 |
+| llama.cpp 0.9 | 256K (q8 KV) | 5,808 ms | 68.4 |
+| vLLM 0.30 · n-gram ×32 | 32K (fp8) | 4,016 ms | **8.1** |
+
+**Same ~15K-token synthetic copy task (300 JSONL lines, 256 output, cold):**
+
+| engine | TTFT | decode |
+| :--- | ---: | ---: |
+| YASAKANI | 2,858 ms | **1,099.7** |
+| vLLM 0.30 · n-gram ×32 | 1,570 ms | **1,065.5** |
+| llm-engine-5090 | 2,813 ms | 567.7 |
+| llama.cpp 0.9 · n-gram-simple | 3,821 ms | 480.9 |
+
+Two conclusions, both uncomfortable for the earlier narrative:
+
+1. **At long context the generic ranking changes.** YASAKANI (234 tok/s) is 3.4x this engine at 22K,
+   because its drafter still fires on free text while the n-gram copy path does not. This engine and
+   llama.cpp are level (~68–70), and vLLM's 32-wide n-gram collapses to 8 tok/s verifying drafts it
+   almost never accepts at this context.
+2. **The copy lead at 15K goes to YASAKANI and vLLM**, not to this engine: 1,100 / 1,066 vs 568.
+   The 4.8K edit case still favours this engine (clean e2e 985–999 vs 770 / 543), but that lead is
+   **not established at 15K or 26K**. The synthetic task also differs from `edit_code`; a real long
+   edit case is still the missing measurement.
+
+vLLM's 8.1 tok/s row is a spec-config artefact (`ngram ×32` on text with no matches), not vLLM's
+kernel ceiling — its MTP ×3 arm read 61–97 tok/s on random text at 16K.
+
+Caveats: one run per cell, cold prefix, 22–26K prompts; vLLM at fp8 KV vs the others' Q4/int8/q8;
+the copy row uses a synthetic JSONL source, not the repo's `edit_code` case.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
