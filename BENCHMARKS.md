@@ -827,8 +827,57 @@ against the 1,380 GB/s those shapes reach, and a 4-bit version would run at the 
 
 ---
 
-### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
+### 1.25 Prefill: where the 4.4 s goes, and the query-tile fix
 
+Decode had been the whole story until §1.24 closed it. Prefill had not been looked at since Wave 19.
+`bench/prefill_sum.py` on a 19,287-token prompt (window from the first full-attention prefill kernel to
+the first decode launch; `bench/profile_run.sh` captures the trace):
+
+| ms | % | kernel |
+| ---: | ---: | :--- |
+| 2,066.9 | 46.9 | `q38_full_attn_prefill_tc_kernel` |
+| 781 | 17.7 | cublasLt prefill GEMMs (cutlass sm120 + nvjet) |
+| 454.3 | 10.3 | `q38_gdn_recurrent_prefill_384cta_kernel` |
+| 293 | 6.7 | activation quantise + weight-scale swizzle (4 kernels) |
+| 223.5 | 5.1 | `sm89_xmma_gemm_e4m3…` — an SM89 cuBLAS kernel running on a 5090 |
+| 213 | 4.8 | swiglu / rmsnorm / conv1d / norm-gate |
+
+Window `4,409 ms`, busy `4,068 ms` (92 %), `4,374 tok/s`.
+
+**Attention was bound by KV re-reads, not FLOPs.** The kernel runs
+`grid = (NUM_HEADS, ceil(B/TQ))` with `TQ = 16` queries per block and one *query* head per block,
+while `GQA_RATIO = 6` query heads share each KV head. So the KV tile is re-read once per query tile
+(`B/TQ` times) **and** 6 times over for the group. Total ≈ `(24/16) · (B²/2) · 512 B · 16 layers`
+≈ `2.3 TB` at B = 19,287 for q4 KV, which at ~1.4 TB/s is `1.63 s` — 79 % of the measured `2.07 s`.
+`TQ` therefore divides the dominant term directly.
+
+`PREFILL_TQ` 16 → 32 (two 16-row mma groups per block, per-row softmax and mma order untouched):
+
+| | TQ=16 | TQ=32 | Δ |
+| :--- | ---: | ---: | ---: |
+| attention | 2,066.9 ms | **1,388.7 ms** | **−33 %** |
+| prefill window | 4,409 ms | **3,861 ms** | −12.4 % |
+| prefill busy | 4,068 ms | 3,421 ms | −16 % |
+| throughput | 4,374 tok/s | **4,995 tok/s** | +14 % |
+| engine `prefill_ms` (same prompt) | 4,484.7 | 4,083.1 | −9.0 % |
+
+Paired A/B on the 8.4 K-token prompt (3 pairs, separate binaries, clock gated): prefill ratio `0.929`
+(`0.911 / 0.929 / 0.958`), i.e. **7.1 % faster**, with identical output hashes
+(`07a7fb8435f240ca`) — the per-row math is unchanged, only which block owns a row. Decode `pass_ms`
+is unaffected, as expected: the decode attention kernel is a different one.
+
+Only 33 % of attention was recovered from halving the traffic, so the rest is not traffic: doubling
+TQ doubles the per-thread accumulator (`acc[2][8][4]`) and Q fragments (`qa[2][4][4]`), which lowers
+occupancy. That is the wall for the next step:
+
+* **TQ = 64** would halve traffic again but needs ~200 registers per thread; it needs 8 warps with
+  32-dim slices, i.e. a real restructure of the warp↔dim mapping.
+* **Sharing one KV head across its 6 query heads** is worth another 6× on the same term and has the
+  same register problem.
+* **`sm89_xmma_gemm` at 223 ms (5.1 %)** is a separate and cheaper lead: cublasLt is choosing a
+  Hopper-generation kernel on sm_120 for some shape.
+
+---
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
 `q38_full_attn_prefill_tiled_kernel` (the 16 full-attention layers) ran **5.6 s of the 8.0 s
 prefill (72%)** — QK^T softmax and P·V were computed in **scalar FP32 per KV token**

@@ -122,11 +122,13 @@ def measure(messages, max_new, runs):
         steps = tm.get("spec_steps", 0)
         text = ((d.get("choices") or [{}])[0].get("message", {}).get("content")) or ""
         out.append({"pass_ms": tm.get("decode_ms", 0.0) / steps if steps else 0.0,
+                    "prefill_ms": tm.get("prefill_ms", 0.0),
                     "tps": tm.get("decode_tps", 0.0),
                     "tok_per_step": tm.get("mtp_avg", 0.0),
                     "sha": hashlib.sha256(text.strip().encode()).hexdigest()[:16],
                     "clock": min(c0, c1)})
     return {"pass_ms": statistics.median(r["pass_ms"] for r in out),
+            "prefill_ms": statistics.median(r["prefill_ms"] for r in out),
             "tps": statistics.median(r["tps"] for r in out),
             "tok_per_step": statistics.median(r["tok_per_step"] for r in out),
             "shas": {r["sha"] for r in out},
@@ -139,11 +141,14 @@ def main():
     ap.add_argument("--pairs", type=int, default=3)
     ap.add_argument("--case", default="code_free")
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--metric", default="pass_ms", choices=("pass_ms", "prefill_ms"),
+                    help="prefill_ms for a prefill experiment, pass_ms for decode")
     a = ap.parse_args()
 
+    metric = a.metric
     arms = [parse_arm(s) for s in a.arm]
     messages, max_new = case_payload(a.case)
-    print(f"case={a.case} pairs={a.pairs} runs/arm={a.runs} arms={[n for n, _ in arms]}")
+    print(f"case={a.case} metric={metric} pairs={a.pairs} runs/arm={a.runs} arms={[n for n, _ in arms]}")
 
     per_pair = {}
     for p in range(a.pairs):
@@ -155,24 +160,24 @@ def main():
             m = measure(messages, max_new, a.runs)
             per_pair[p][name] = m
             cold = "COLD " if m["clock"] < CLOCK_MIN else ""
-            print(f"  pair{p} arm={name:<5} pass={m['pass_ms']:6.2f}ms tps={m['tps']:7.1f} "
-                  f"tok/step={m['tok_per_step']:5.2f} clk>={m['clock']} {cold}sha={sorted(m['shas'])}",
+            print(f"  pair{p} arm={name:<5} {metric}={m[metric]:8.2f} pass={m['pass_ms']:6.2f} "
+                  f"prefill={m['prefill_ms']:7.1f} clk>={m['clock']} {cold}sha={sorted(m['shas'])}",
                   flush=True)
 
     names = [n for n, _ in arms]
     print("\n=== per-arm ===")
     for n in names:
-        v = [m[n]["pass_ms"] for m in per_pair.values() if n in m]
+        v = [m[n][metric] for m in per_pair.values() if n in m]
         if v:
-            print(f"{n:<5} median pass={statistics.median(v):6.2f}ms samples={[round(x, 2) for x in v]}")
+            print(f"{n:<5} median {metric}={statistics.median(v):8.2f} samples={[round(x, 2) for x in v]}")
 
     if len(names) == 2:
         a0, a1 = names
         pairs = [p for p in per_pair if a0 in per_pair[p] and a1 in per_pair[p]]
         if pairs:
-            ratios = [per_pair[p][a1]["pass_ms"] / per_pair[p][a0]["pass_ms"] for p in pairs]
+            ratios = [per_pair[p][a1][metric] / per_pair[p][a0][metric] for p in pairs]
             med = statistics.median(ratios)
-            print(f"paired pass ratio {a1}/{a0}: median={med:.3f} all={[round(r, 3) for r in ratios]}")
+            print(f"paired {metric} ratio {a1}/{a0}: median={med:.3f} all={[round(r, 3) for r in ratios]}")
             print(f"=> {a1} is {abs(1 - med) * 100:.1f}% "
                   f"{'faster' if med < 1 else 'slower'} (ratio > 1 = regression)")
             sa = set().union(*(per_pair[p][a0]["shas"] for p in pairs))

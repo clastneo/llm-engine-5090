@@ -22,6 +22,11 @@ constexpr float RMS_EPS = 1e-6f;
 // B <= TC_WIDE_TILES2_MAX_B -> 2 tiles, above -> 4 (register pressure vs occupancy, measured).
 constexpr int TC_WIDE_TILES2_MAX_B = 16;
 
+// Full-attention prefill query tile (rows per block). The KV tile is re-read once per query tile,
+// and attention prefill is bound by that traffic (§1.26), so TQ directly divides it: 16 -> 32 halves
+// the KV reads. TQ/16 16-row mma groups are processed per block.
+constexpr int PREFILL_TQ = 32;
+
 // Tiny-N bf16 GEMV (GDN in_proj_a/b): the row-loop mapping processes up to this many tokens per
 // warp so one weight fetch serves them all (see q38_bf16_linear_row_kernel).
 constexpr int TINY_GEMV_ROWLOOP_TOKENS = 8;
