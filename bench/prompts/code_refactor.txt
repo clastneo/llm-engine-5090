@@ -1,0 +1,11 @@
+Refactor the following Python function for readability and performance. Keep the public API and all behavior identical, use type hints, add a short docstring, and return ONLY the refactored code followed by at most two bullet points of notes.
+
+```python
+def proc(rows):
+    out=[]
+    for r in rows:
+        x=r.get('v',0)
+        if x>0:
+            out.append((r['id'], x*1.05))
+    return out
+```

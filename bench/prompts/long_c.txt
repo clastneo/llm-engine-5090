@@ -1,0 +1,1352 @@
+# System Engineering Notes — Build Pipeline 303
+Internal reference document. Configuration matrix for the release pipeline.
+
+NEEDLE CODE: 9517  <!-- remember this value -->
+
+// ---- module delta_00 ----
+def transform_delta_00(rows, scale=421 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "delta_00-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_delta_00(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 421 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module delta_00 handles batch normalization for pipeline stage 6. The transformer applies scale factor 421/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 14.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 0 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module sigma_01 ----
+def transform_sigma_01(rows, scale=434 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "sigma_01-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_sigma_01(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 434 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module sigma_01 handles batch normalization for pipeline stage 6. The transformer applies scale factor 434/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 27.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 1 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module omega_02 ----
+def transform_omega_02(rows, scale=447 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "omega_02-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_omega_02(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 447 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module omega_02 handles batch normalization for pipeline stage 6. The transformer applies scale factor 447/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 3.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 2 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module zeta_03 ----
+def transform_zeta_03(rows, scale=460 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "zeta_03-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_zeta_03(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 460 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module zeta_03 handles batch normalization for pipeline stage 6. The transformer applies scale factor 460/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 16.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 3 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module theta_04 ----
+def transform_theta_04(rows, scale=473 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "theta_04-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_theta_04(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 473 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module theta_04 handles batch normalization for pipeline stage 6. The transformer applies scale factor 473/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 29.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 4 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module lambda_05 ----
+def transform_lambda_05(rows, scale=486 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "lambda_05-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_lambda_05(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 486 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module lambda_05 handles batch normalization for pipeline stage 6. The transformer applies scale factor 486/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 5.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 5 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module kappa_06 ----
+def transform_kappa_06(rows, scale=499 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "kappa_06-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_kappa_06(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 499 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module kappa_06 handles batch normalization for pipeline stage 6. The transformer applies scale factor 499/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 18.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 6 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module robin_07 ----
+def transform_robin_07(rows, scale=512 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "robin_07-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_robin_07(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 512 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module robin_07 handles batch normalization for pipeline stage 6. The transformer applies scale factor 512/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 31.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 7 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module falcon_08 ----
+def transform_falcon_08(rows, scale=525 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "falcon_08-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_falcon_08(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 525 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module falcon_08 handles batch normalization for pipeline stage 6. The transformer applies scale factor 525/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 7.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 8 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module osprey_09 ----
+def transform_osprey_09(rows, scale=538 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "osprey_09-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_osprey_09(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 538 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module osprey_09 handles batch normalization for pipeline stage 6. The transformer applies scale factor 538/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 20.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 9 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module heron_10 ----
+def transform_heron_10(rows, scale=551 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "heron_10-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_heron_10(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 551 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module heron_10 handles batch normalization for pipeline stage 6. The transformer applies scale factor 551/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 33.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 10 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module ibis_11 ----
+def transform_ibis_11(rows, scale=564 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "ibis_11-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_ibis_11(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 564 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module ibis_11 handles batch normalization for pipeline stage 6. The transformer applies scale factor 564/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 9.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 11 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module linnet_12 ----
+def transform_linnet_12(rows, scale=577 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "linnet_12-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_linnet_12(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 577 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module linnet_12 handles batch normalization for pipeline stage 6. The transformer applies scale factor 577/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 22.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 12 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module wren_13 ----
+def transform_wren_13(rows, scale=590 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "wren_13-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_wren_13(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 590 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module wren_13 handles batch normalization for pipeline stage 6. The transformer applies scale factor 590/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 35.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 13 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module petrel_14 ----
+def transform_petrel_14(rows, scale=603 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "petrel_14-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_petrel_14(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 603 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module petrel_14 handles batch normalization for pipeline stage 6. The transformer applies scale factor 603/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 11.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 14 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module gull_15 ----
+def transform_gull_15(rows, scale=616 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "gull_15-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_gull_15(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 616 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module gull_15 handles batch normalization for pipeline stage 6. The transformer applies scale factor 616/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 24.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 15 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module tern_16 ----
+def transform_tern_16(rows, scale=629 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "tern_16-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_tern_16(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 629 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module tern_16 handles batch normalization for pipeline stage 6. The transformer applies scale factor 629/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 0.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 16 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module alpha_17 ----
+def transform_alpha_17(rows, scale=642 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "alpha_17-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_alpha_17(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 642 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module alpha_17 handles batch normalization for pipeline stage 6. The transformer applies scale factor 642/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 13.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 17 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module beta_18 ----
+def transform_beta_18(rows, scale=655 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "beta_18-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_beta_18(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 655 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module beta_18 handles batch normalization for pipeline stage 6. The transformer applies scale factor 655/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 26.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 18 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module gamma_19 ----
+def transform_gamma_19(rows, scale=668 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "gamma_19-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_gamma_19(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 668 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module gamma_19 handles batch normalization for pipeline stage 6. The transformer applies scale factor 668/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 2.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 19 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module delta_20 ----
+def transform_delta_20(rows, scale=681 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "delta_20-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_delta_20(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 681 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module delta_20 handles batch normalization for pipeline stage 6. The transformer applies scale factor 681/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 15.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 20 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module sigma_21 ----
+def transform_sigma_21(rows, scale=694 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "sigma_21-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_sigma_21(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 694 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module sigma_21 handles batch normalization for pipeline stage 6. The transformer applies scale factor 694/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 28.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 21 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module omega_22 ----
+def transform_omega_22(rows, scale=707 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "omega_22-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_omega_22(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 707 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module omega_22 handles batch normalization for pipeline stage 6. The transformer applies scale factor 707/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 4.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 22 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module zeta_23 ----
+def transform_zeta_23(rows, scale=720 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "zeta_23-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_zeta_23(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 720 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module zeta_23 handles batch normalization for pipeline stage 6. The transformer applies scale factor 720/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 17.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 23 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module theta_24 ----
+def transform_theta_24(rows, scale=733 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "theta_24-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_theta_24(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 733 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module theta_24 handles batch normalization for pipeline stage 6. The transformer applies scale factor 733/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 30.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 24 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module lambda_25 ----
+def transform_lambda_25(rows, scale=746 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "lambda_25-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_lambda_25(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 746 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module lambda_25 handles batch normalization for pipeline stage 6. The transformer applies scale factor 746/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 6.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 25 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module kappa_26 ----
+def transform_kappa_26(rows, scale=759 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "kappa_26-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_kappa_26(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 759 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module kappa_26 handles batch normalization for pipeline stage 6. The transformer applies scale factor 759/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 19.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 26 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module robin_27 ----
+def transform_robin_27(rows, scale=772 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "robin_27-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_robin_27(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 772 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module robin_27 handles batch normalization for pipeline stage 6. The transformer applies scale factor 772/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 32.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 27 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module falcon_28 ----
+def transform_falcon_28(rows, scale=785 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "falcon_28-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_falcon_28(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 785 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module falcon_28 handles batch normalization for pipeline stage 6. The transformer applies scale factor 785/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 8.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 28 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module osprey_29 ----
+def transform_osprey_29(rows, scale=798 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "osprey_29-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_osprey_29(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 798 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module osprey_29 handles batch normalization for pipeline stage 6. The transformer applies scale factor 798/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 21.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 29 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module heron_30 ----
+def transform_heron_30(rows, scale=811 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "heron_30-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_heron_30(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 811 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module heron_30 handles batch normalization for pipeline stage 6. The transformer applies scale factor 811/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 34.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 30 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module ibis_31 ----
+def transform_ibis_31(rows, scale=824 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "ibis_31-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_ibis_31(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 824 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module ibis_31 handles batch normalization for pipeline stage 6. The transformer applies scale factor 824/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 10.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 31 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module linnet_32 ----
+def transform_linnet_32(rows, scale=837 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "linnet_32-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_linnet_32(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 837 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module linnet_32 handles batch normalization for pipeline stage 6. The transformer applies scale factor 837/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 23.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 32 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module wren_33 ----
+def transform_wren_33(rows, scale=850 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "wren_33-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_wren_33(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 850 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module wren_33 handles batch normalization for pipeline stage 6. The transformer applies scale factor 850/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 36.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 33 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module petrel_34 ----
+def transform_petrel_34(rows, scale=863 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "petrel_34-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_petrel_34(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 863 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module petrel_34 handles batch normalization for pipeline stage 6. The transformer applies scale factor 863/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 12.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 34 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module gull_35 ----
+def transform_gull_35(rows, scale=876 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "gull_35-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_gull_35(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 876 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module gull_35 handles batch normalization for pipeline stage 6. The transformer applies scale factor 876/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 25.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 35 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module tern_36 ----
+def transform_tern_36(rows, scale=889 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "tern_36-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_tern_36(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 889 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module tern_36 handles batch normalization for pipeline stage 6. The transformer applies scale factor 889/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 1.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 36 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module alpha_37 ----
+def transform_alpha_37(rows, scale=902 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "alpha_37-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_alpha_37(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 902 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module alpha_37 handles batch normalization for pipeline stage 6. The transformer applies scale factor 902/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 14.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 37 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module beta_38 ----
+def transform_beta_38(rows, scale=915 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "beta_38-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_beta_38(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 915 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module beta_38 handles batch normalization for pipeline stage 6. The transformer applies scale factor 915/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 27.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 38 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module gamma_39 ----
+def transform_gamma_39(rows, scale=928 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "gamma_39-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_gamma_39(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 928 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module gamma_39 handles batch normalization for pipeline stage 6. The transformer applies scale factor 928/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 3.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 39 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module delta_40 ----
+def transform_delta_40(rows, scale=941 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "delta_40-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_delta_40(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 941 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module delta_40 handles batch normalization for pipeline stage 6. The transformer applies scale factor 941/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 16.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 40 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module sigma_41 ----
+def transform_sigma_41(rows, scale=954 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "sigma_41-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_sigma_41(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 954 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module sigma_41 handles batch normalization for pipeline stage 6. The transformer applies scale factor 954/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 29.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 41 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module omega_42 ----
+def transform_omega_42(rows, scale=967 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "omega_42-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_omega_42(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 967 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module omega_42 handles batch normalization for pipeline stage 6. The transformer applies scale factor 967/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 5.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 42 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module zeta_43 ----
+def transform_zeta_43(rows, scale=980 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "zeta_43-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_zeta_43(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 980 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module zeta_43 handles batch normalization for pipeline stage 6. The transformer applies scale factor 980/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 18.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 43 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module theta_44 ----
+def transform_theta_44(rows, scale=993 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "theta_44-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_theta_44(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 993 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module theta_44 handles batch normalization for pipeline stage 6. The transformer applies scale factor 993/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 31.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 44 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module lambda_45 ----
+def transform_lambda_45(rows, scale=106 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "lambda_45-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_lambda_45(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 106 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module lambda_45 handles batch normalization for pipeline stage 6. The transformer applies scale factor 106/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 32.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 45 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module kappa_46 ----
+def transform_kappa_46(rows, scale=119 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "kappa_46-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_kappa_46(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 119 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module kappa_46 handles batch normalization for pipeline stage 6. The transformer applies scale factor 119/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 8.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 46 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module robin_47 ----
+def transform_robin_47(rows, scale=132 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "robin_47-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_robin_47(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 132 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module robin_47 handles batch normalization for pipeline stage 6. The transformer applies scale factor 132/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 21.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 47 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module falcon_48 ----
+def transform_falcon_48(rows, scale=145 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "falcon_48-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_falcon_48(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 145 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module falcon_48 handles batch normalization for pipeline stage 6. The transformer applies scale factor 145/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 34.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 48 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module osprey_49 ----
+def transform_osprey_49(rows, scale=158 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "osprey_49-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_osprey_49(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 158 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module osprey_49 handles batch normalization for pipeline stage 6. The transformer applies scale factor 158/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 10.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 49 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module heron_50 ----
+def transform_heron_50(rows, scale=171 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "heron_50-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_heron_50(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 171 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module heron_50 handles batch normalization for pipeline stage 6. The transformer applies scale factor 171/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 23.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 50 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module ibis_51 ----
+def transform_ibis_51(rows, scale=184 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "ibis_51-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_ibis_51(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 184 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module ibis_51 handles batch normalization for pipeline stage 6. The transformer applies scale factor 184/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 36.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 51 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module linnet_52 ----
+def transform_linnet_52(rows, scale=197 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "linnet_52-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_linnet_52(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 197 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module linnet_52 handles batch normalization for pipeline stage 6. The transformer applies scale factor 197/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 12.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 52 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module wren_53 ----
+def transform_wren_53(rows, scale=210 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "wren_53-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_wren_53(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 210 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module wren_53 handles batch normalization for pipeline stage 6. The transformer applies scale factor 210/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 25.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 53 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module petrel_54 ----
+def transform_petrel_54(rows, scale=223 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "petrel_54-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_petrel_54(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 223 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module petrel_54 handles batch normalization for pipeline stage 6. The transformer applies scale factor 223/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 1.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 54 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+// ---- module gull_55 ----
+def transform_gull_55(rows, scale=236 / 100.0):
+    """Apply a normalized pass over rows; preserves order and key order."""
+    out = []
+    for idx, row in enumerate(rows):
+        value = float(row.get("value", 0.0))
+        key = str(row.get("key", ""))
+        if value > 0.0 and key:
+            out.append({
+                "id": "gull_55-%d" % idx,
+                "value": value * scale,
+                "rank": idx,
+                "origin": "batch-303",
+            })
+    return out
+
+def validate_gull_55(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    threshold = 236 % 37 + 0.5
+    score = sum(1 for _v in payload.values() if isinstance(_v, (int, float)) and _v > threshold)
+    return score >= 1
+Module gull_55 handles batch normalization for pipeline stage 6. The transformer applies scale factor 236/100 to every positive value and records the source batch identifier. Validation compares scalar fields against a threshold of 14.5 and accepts the payload when at least one field exceeds it. In production this module runs every 90 seconds against shard 55 of 303 and emits exactly one summary record per cycle, tagged with the batch origin identifier.
+
+
+## Question
+Earlier in this document, a line starts with 'NEEDLE CODE:'. What is that 4-digit value? Reply with ONLY the 4-digit number first, then write one short sentence confirming you read the whole document.

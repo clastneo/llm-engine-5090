@@ -705,7 +705,7 @@ The two ctx settings are indistinguishable here (as they must be — same stream
 spread inside each row is now 1–3 % instead of the 17 % the same table showed before `bench5.py`
 sampled the clock per run. Those older figures are superseded.
 
-Harness contracts (all in `/opt/bench5090`, each one carries its own guards in its docstring):
+Harness contracts (`bench/`, versioned — each one carries its own guards in its docstring):
 
 | script | measures | guards |
 | :--- | :--- | :--- |

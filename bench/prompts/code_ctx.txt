@@ -1,0 +1,561 @@
+You are given three Python modules from one tooling repo.
+
+### code_health.py
+```python
+#!/usr/bin/env python3
+"""Code-work health benchmark for the live router.
+
+Checks that matter for day-to-day coding use:
+  1. code generation validity   (ast.parse of the emitted python block)
+  2. completeness               (finish_reason, no runaway repetition)
+  3. long single-shot code      (3k tokens, still parses, no truncation)
+  4. multi-turn edit session    (prefix cache, final code parses, keeps required symbols)
+  5. structured output          (JSON parses)
+  6. determinism                (same prompt twice, T=0 -> identical text)
+  7. long-context code reading  (8K-token real source file, grounded answer)
+  8. stability                  (VRAM / host RAM / errors across the whole run)
+"""
+import ast, json, os, re, statistics, subprocess, time, urllib.error, urllib.request
+
+API = "http://127.0.0.1:8765/v1"
+ROUTER = "http://127.0.0.1:8765"
+NS = "/usr/lib/wsl/lib/nvidia-smi"
+MODEL = "qwen3.8-27b-nvfp4"
+
+def gpu_vram():
+    try:
+        return int(subprocess.check_output([NS, "--query-gpu=memory.used", "--format=csv,noheader,nounits"]).decode())
+    except Exception:
+        return -1
+
+def host_used():
+    try:
+        return int(subprocess.check_output(["free", "-m"]).decode().splitlines()[1].split()[2])
+    except Exception:
+        return -1
+
+def post(path, payload, timeout=1800):
+    req = urllib.request.Request(API + path, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read())
+        return body, time.time() - t0, None
+    except urllib.error.HTTPError as e:
+        return None, time.time() - t0, f"HTTP {e.code}: {e.read()[:200].decode('utf-8','replace')}"
+    except Exception as e:
+        return None, time.time() - t0, repr(e)
+
+def chat(prompt, max_tokens, effort="none", clear_cache=True, timeout=1800):
+    if clear_cache:
+        try:
+            post("/router/cache/clear", {}, timeout=30)
+        except Exception:
+            pass
+    d, wall, err = post("/chat/completions", {
+        "model": MODEL, "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens, "temperature": 0.0, "reasoning_effort": effort}, timeout=timeout)
+    if err:
+        return {"err": err, "wall": wall}
+    ch = d["choices"][0]
+    msg = ch["message"]
+    return {"wall": wall, "text": msg.get("content") or "",
+            "reasoning": msg.get("reasoning_content") or "",
+            "finish": ch.get("finish_reason"),
+            "tps": d.get("timings", {}).get("decode_tps", 0),
+            "prefill": d.get("timings", {}).get("prefill_ms", 0),
+            "usage": d.get("usage", {})}
+
+PY_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S)
+
+def biggest_python(text):
+    blocks = [b for b in PY_BLOCK.findall(text) if b.strip()]
+    if not blocks:
+        return text if text.strip().startswith(("def ", "import ", "class ", "#", '"""')) else ""
+    return max(blocks, key=len)
+
+def parses(code):
+    if not code.strip():
+        return False, "no code block"
+    try:
+        ast.parse(code)
+        return True, "ok"
+    except SyntaxError as e:
+        return False, f"SyntaxError line {e.lineno}: {e.msg}"
+
+def max_ngram_repeat(text, n=12):
+    words = text.split()
+    if len(words) < n * 3:
+        return 1
+    seen = {}
+    for i in range(len(words) - n):
+        g = " ".join(words[i:i + n])
+        seen[g] = seen.get(g, 0) + 1
+    return max(seen.values())
+
+CASES = [
+    ("merge_intervals", "Write a Python function that merges overlapping intervals. Include a docstring, type hints, and handle empty input.", 700),
+    ("lru_cache", "Implement an LRU cache class in pure Python with O(1) get and put. Include type hints and a short usage example.", 800),
+    ("csv_tophandles", "Write a Python script that reads orders.csv (columns: customer,amount) and prints the top 3 customers by total revenue. Use only the standard library.", 700),
+    ("async_refactor", "Refactor this to asyncio and keep the same behaviour:\n\n```python\nimport time\ndef fetch_all(urls):\n    out = []\n    for u in urls:\n        time.sleep(0.1)\n        out.append(len(u))\n    return out\n```", 700),
+    ("bugfix", "Find and fix the bug, then explain it in one line:\n\n```python\ndef binary_search(a, x):\n    lo, hi = 0, len(a)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if a[mid] < x:\n            lo = mid\n        else:\n            hi = mid\n    return lo\n```", 600),
+    ("pytest", "Write pytest tests for this function, covering edge cases:\n\n```python\ndef clamp(x, lo, hi):\n    return max(lo, min(x, hi))\n```", 600),
+    ("config_loader", "Write a dataclass-based config loader that reads defaults, then a JSON file, then environment overrides. Standard library only.", 800),
+    ("traceback_fix", "Explain the root cause and give the fix:\n\nTraceback (most recent call last):\n  File \"app.py\", line 12, in <module>\n    data = json.load(open(path))\nFileNotFoundError: [Errno 2] No such file or directory: 'config.json'", 600),
+]
+
+print(f"start: vram={gpu_vram()}MB host={host_used()}MB")
+rows = []
+vram_samples = [gpu_vram()]
+for name, prompt, mt in CASES:
+    r = chat(prompt, mt)
+    vram_samples.append(gpu_vram())
+    if "err" in r:
+        print(f"  {name:<16} ERROR {r['err']}")
+        rows.append((name, False, None, 0))
+        continue
+    code = biggest_python(r["text"])
+    ok, why = parses(code)
+    rep = max_ngram_repeat(r["text"])
+    rows.append((name, ok, r["finish"], r["tps"]))
+    print(f"  {name:<16} parse={'OK ' if ok else 'FAIL'}  finish={r['finish']:<6} "
+          f"tok={r['usage'].get('completion_tokens',0):<4} {r['tps']:6.1f} tok/s rep={rep} "
+          f"{'' if ok else '-> ' + why}")
+
+print("\n=== 3. long single-shot code (3k tokens) ===")
+long_prompt = ("Write a complete, self-contained Python module implementing a token-bucket rate limiter: "
+               "the bucket class, a decorator, thread-safety, and a pytest test module in the same file. "
+               "Everything must be valid Python and runnable.")
+r = chat(long_prompt, 3000)
+if "err" in r:
+    print(f"  ERROR {r['err']}")
+else:
+    code = biggest_python(r["text"])
+    ok, why = parses(code)
+    print(f"  finish={r['finish']} tok={r['usage'].get('completion_tokens')} "
+          f"{r['tps']:.1f} tok/s code_chars={len(code)} parse={'OK' if ok else 'FAIL ' + why} "
+          f"rep={max_ngram_repeat(r['text'])}")
+
+print("\n=== 4. multi-turn edit session (prefix cache) ===")
+mod = ("import math\n\n\n"
+       "def circle_area(r):\n"
+       "    return math.pi * r * r\n")
+msgs = [{"role": "user", "content": "Here is a module:\n```python\n" + mod +
+         "```\nAdd a function `circle_perimeter` next to it. Keep the existing function untouched."}]
+d, wall, err = post("/chat/completions", {"model": MODEL, "messages": msgs, "max_tokens": 500,
+                                         "temperature": 0.0, "reasoning_effort": "none"})
+if err:
+    print(f"  turn1 ERROR {err}")
+else:
+    t1 = d["choices"][0]["message"].get("content") or ""
+    tm = d.get("timings", {})
+    print(f"  turn1: prefill={tm.get('prefill_ms',0):.0f}ms {tm.get('decode_tps',0):.1f} tok/s parse={parses(biggest_python(t1))[0]}")
+    msgs += [{"role": "assistant", "content": t1},
+             {"role": "user", "content": "Now return the whole module in one code block, with both functions and a `__all__` list."}]
+    d2, wall2, err2 = post("/chat/completions", {"model": MODEL, "messages": msgs, "max_tokens": 900,
+                                                "temperature": 0.0, "reasoning_effort": "none"})
+    if err2:
+        print(f"  turn2 ERROR {err2}")
+    else:
+        t2 = d2["choices"][0]["message"].get("content") or ""
+        tm2 = d2.get("timings", {})
+        code2 = biggest_python(t2)
+        ok2, why2 = parses(code2)
+        syms = all(s in code2 for s in ("circle_area", "circle_perimeter", "__all__"))
+        print(f"  turn2: prefill={tm2.get('prefill_ms',0):.0f}ms (cache) {tm2.get('decode_tps',0):.1f} tok/s "
+              f"parse={'OK' if ok2 else 'FAIL ' + why2} symbols_kept={syms}")
+
+print("\n=== 5. structured output (JSON) ===")
+json_ok = 0
+for i in range(4):
+    r = chat('Return ONLY a JSON array of 3 objects with keys "name" (string) and "score" (integer 0-100). '
+             'No prose, no markdown fences.', 200)
+    if "err" in r:
+        print(f"  sample{i+1} ERROR {r['err']}")
+        continue
+    txt = r["text"].strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt).strip()
+    try:
+        v = json.loads(txt)
+        good = isinstance(v, list) and len(v) == 3 and all(isinstance(o, dict) and "name" in o and "score" in o for o in v)
+        json_ok += 1 if good else 0
+        print(f"  sample{i+1}: json=OK shape_ok={good}")
+    except Exception as e:
+        print(f"  sample{i+1}: json=FAIL {e!r} head={txt[:60]!r}")
+
+print("\n=== 6. determinism (T=0, same prompt twice) ===")
+for tag, p in (("algo", "Write a Python function that checks if a string is a valid IPv4 address."),
+               ("refactor", "Rewrite this in one line: total = 0\nfor x in xs:\n    total += x"),
+               ("explain", "In two sentences: what does torch.no_grad() do?")):
+    a = chat(p, 300)
+    b = chat(p, 300)
+    same = ("err" not in a and "err" not in b and a["text"].strip() == b["text"].strip())
+    print(f"  {tag:<9} identical={same} tok={a.get('usage',{}).get('completion_tokens')}")
+
+print("\n=== 7. long-context code reading (8K-token source file) ===")
+src = open("/mnt/c/dev/projects/llm-engine-5090/cuda/kernels_linear.cu", encoding="utf-8").read()
+chunk = src[: int(len(src) * 0.35)]
+r = chat("Here is a CUDA source file. In 6 short bullet points, say what the first three kernels do "
+         "and what data layout they assume.\n\n```cpp\n" + chunk + "\n```", 500)
+if "err" in r:
+    print(f"  ERROR {r['err']}")
+else:
+    print(f"  prompt_tokens={r['usage'].get('prompt_tokens')} prefill={r['prefill']:.0f}ms "
+          f"{r['tps']:.1f} tok/s bullets={r['text'].count('- ')}")
+    print("  head:", " ".join(r["text"].split())[:160], "...")
+
+print("\n=== 8. stability ===")
+m = json.load(urllib.request.urlopen(ROUTER + "/v1/router/metrics", timeout=10))
+q = [x for x in m["routes"] if x["id"] == "qwen3.8-27b"][0]
+print(f"  vram: start={vram_samples[0]}MB end={gpu_vram()}MB min={min(vram_samples)} max={max(vram_samples)}")
+print(f"  host used: {host_used()}MB | router vram={m['vram_used_mb']}MB free={m['vram_free_mb']}MB")
+print(f"  requests={q['requests_total']} errors={q['errors_total']} cache hits/misses={q['prefix_cache_hits']}/{q['prefix_cache_misses']} "
+      f"slots={q['prefix_cache_slots_used']}/{q['prefix_cache_slots_max']} host_cache={q['prefix_cache_host_mb']}MB")
+parsed = sum(1 for r in rows if r[1])
+print(f"\n  code generation: parse {parsed}/{len(rows)}  |  finish reasons: "
+      f"{ {r[2] for r in rows} }  |  tps mean={statistics.mean([r[3] for r in rows if r[3]]):.1f}")
+
+```
+
+### health_battery.py
+```python
+#!/usr/bin/env python3
+"""Full health + performance battery for the live llm-engine-5090 router.
+
+Sections:
+  1. decode: natural T=0, long generation, reasoning-effort case
+  2. prefill scaling (1K -> 38K)
+  3. control-plane responsiveness during a long generation
+  4. multi-turn prefix cache
+  5. concurrency (3 clients)
+  6. soak: 12 sequential mixed requests, VRAM / counters before-after
+"""
+import json, os, statistics, threading, time, urllib.error, urllib.request
+
+API = "http://127.0.0.1:8765/v1"
+ROUTER = "http://127.0.0.1:8765"
+MODEL = "qwen3.8-27b"
+LONG = open("/opt/bench5090/prompts/long_a.txt", encoding="utf-8").read()
+
+vram = []
+_running = True
+
+def poll_vram():
+    while _running:
+        try:
+            out = os.popen("nvidia-smi --query-gpu=memory.used,clocks.sm,temperature.gpu --format=csv,noheader,nounits").read().strip()
+            used, clk, temp = [x.strip() for x in out.split(",")]
+            vram.append((int(used), int(clk), int(temp)))
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+def get(path, timeout=20):
+    t0 = time.time()
+    with urllib.request.urlopen(ROUTER + path, timeout=timeout) as r:
+        body = json.loads(r.read())
+    return body, (time.time() - t0) * 1000
+
+def post(path, payload, timeout=1800):
+    req = urllib.request.Request(API + path, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+        return json.loads(body), (time.time() - t0) * 1000, None
+    except Exception as e:
+        return None, (time.time() - t0) * 1000, repr(e)
+
+def chat(prompt, max_tokens, effort="none", timeout=1800, cache_clear=True):
+    if cache_clear:
+        try:
+            post("/router/cache/clear", {}, timeout=30)
+        except Exception:
+            pass
+    d, wall, err = post("/chat/completions", {"model": MODEL,
+                                              "messages": [{"role": "user", "content": prompt}],
+                                              "max_tokens": max_tokens, "temperature": 0.0,
+                                              "reasoning_effort": effort}, timeout=timeout)
+    if err:
+        return {"err": err, "wall": wall}
+    tm = d.get("timings", {})
+    u = d.get("usage", {})
+    txt = (d["choices"][0]["message"].get("content") or "")
+    return {"wall": wall, "prefill_ms": tm.get("prefill_ms", 0), "decode_ms": tm.get("decode_ms", 0),
+            "tps": tm.get("decode_tps", 0), "ptok": u.get("prompt_tokens", 0),
+            "ctok": u.get("completion_tokens", 0), "txt": txt}
+
+def line(tag, r):
+    if "err" in r:
+        print(f"{tag:<34} ERROR {r['err']}")
+        return
+    print(f"{tag:<34} prompt={r['ptok']:>6} gen={r['ctok']:>4} "
+          f"prefill={r['prefill_ms']:>7.0f}ms decode={r['decode_ms']:>7.0f}ms "
+          f"{r['tps']:>7.1f} tok/s wall={r['wall']/1000:>6.2f}s")
+
+th = threading.Thread(target=poll_vram, daemon=True)
+th.start()
+m0, _ = get("/v1/router/metrics")
+print("=== router metrics at start ===")
+print(f"vram_used={m0['vram_used_mb']}MB free={m0['vram_free_mb']}MB uptime={m0['uptime_seconds']}s "
+      f"idle_unload={m0['idle_unload_seconds']}s loaded={m0['loaded_count']} hot_swaps={m0['hot_swaps_total']}")
+q = [r for r in m0["routes"] if r["id"] == MODEL][0]
+print(f"{MODEL}: load_count={q['load_count']} last_load_ms={q['last_load_ms']} "
+      f"requests={q['requests_total']} errors={q['errors_total']} "
+      f"cache hits/misses={q['prefix_cache_hits']}/{q['prefix_cache_misses']} "
+      f"slots={q['prefix_cache_slots_used']}/{q['prefix_cache_slots_max']}")
+
+print("\n=== 1. decode ===")
+for i in range(3):
+    line(f"natural T=0 256tok #{i+1}", chat("Explain the difference between a process and a thread in plain English.", 256))
+line("long generation 1500tok", chat("Write a detailed technical explanation of how a modern GPU executes a matrix multiply. Be thorough.", 1500))
+line("reasoning effort=medium 600tok", chat("A train leaves at 3pm going 60mph. Another leaves at 4pm at 80mph. When does it catch up? Show your work.", 600, effort="medium"))
+
+print("\n=== 2. prefill scaling (decode 32 tok each) ===")
+for chars in (4000, 20000, 70000, 140000):
+    p = LONG[:chars]
+    line(f"prefill ~{chars} chars", chat(p, 32))
+
+print("\n=== 3. control-plane during long generation ===")
+res = {}
+def worker():
+    res["gen"] = chat(LONG[:70000], 700, cache_clear=False)
+t = threading.Thread(target=worker); t.start()
+time.sleep(2.0)
+lat = []
+for _ in range(8):
+    _, ms = get("/health")
+    lat.append(ms)
+    time.sleep(0.25)
+t.join()
+print(f"health during generation: med={statistics.median(lat):.1f}ms max={max(lat):.1f}ms | "
+      f"generation {res['gen'].get('tps',0):.1f} tok/s")
+
+print("\n=== 4. multi-turn prefix cache ===")
+try:
+    post("/router/cache/clear", {}, timeout=30)
+except Exception:
+    pass
+msgs = [{"role": "user", "content": LONG[:70000]}]
+d, wall, err = post("/chat/completions", {"model": MODEL, "messages": msgs, "max_tokens": 40,
+                                         "temperature": 0.0, "reasoning_effort": "none"})
+if err:
+    print("turn1 ERROR", err)
+else:
+    tm = d.get("timings", {})
+    print(f"turn1 (cold): prefill={tm.get('prefill_ms',0):.0f}ms decode={tm.get('decode_ms',0):.0f}ms")
+    reply = d["choices"][0]["message"].get("content") or ""
+    msgs += [{"role": "assistant", "content": reply},
+             {"role": "user", "content": "Now list the three most important points as bullets."}]
+    for turn in (2, 3):
+        d, wall, err = post("/chat/completions", {"model": MODEL, "messages": msgs,
+                                                 "max_tokens": 80, "temperature": 0.0,
+                                                 "reasoning_effort": "none"})
+        if err:
+            print(f"turn{turn} ERROR {err}")
+            break
+        tm = d.get("timings", {})
+        print(f"turn{turn}: prefill={tm.get('prefill_ms',0):.0f}ms decode={tm.get('decode_ms',0):.0f}ms "
+              f"({tm.get('decode_tps',0):.1f} tok/s)")
+        msgs += [{"role": "assistant", "content": d["choices"][0]["message"].get("content") or ""},
+                 {"role": "user", "content": f"Turn {turn+1}: shorten that to one line."}]
+
+print("\n=== 5. concurrency (3 clients x 200 tok) ===")
+out = {}
+def client(i):
+    out[i] = chat("List 10 uses of a hash table, one per line.", 200, cache_clear=False)
+t0 = time.time()
+ths = [threading.Thread(target=client, args=(i,)) for i in range(3)]
+for x in ths: x.start()
+for x in ths: x.join()
+total = time.time() - t0
+for i, r in sorted(out.items()):
+    print(f"  client{i}: {r.get('tps',0):7.1f} tok/s wall={r.get('wall',0)/1000:5.2f}s err={r.get('err')}")
+print(f"  3-client wall={total:.2f}s  (serial sum would be "
+      f"{sum(r.get('wall',0) for r in out.values())/1000:.2f}s)")
+
+print("\n=== 6. soak: 12 mixed sequential requests ===")
+sizes = [(64, "none"), (256, "none"), (1024, "none"), (2000, "none"), (300, "medium"),
+         (64, "none"), (512, "none"), (2048, "none"), (128, "medium"), (4096, "none"),
+         (256, "none"), (1500, "none")]
+times = []
+for i, (mt, eff) in enumerate(sizes):
+    r = chat("Summarize the key ideas of transformer attention.", mt, effort=eff, cache_clear=True)
+    times.append(r.get("tps", 0))
+    if "err" in r:
+        print(f"  req{i+1} mt={mt} effort={eff} ERROR {r['err']}")
+    else:
+        print(f"  req{i+1} mt={mt:<5} effort={eff:<6} {r['tps']:7.1f} tok/s "
+              f"prefill={r['prefill_ms']:6.0f}ms wall={r['wall']/1000:5.2f}s")
+
+m1, _ = get("/v1/router/metrics")
+q1 = [r for r in m1["routes"] if r["id"] == MODEL][0]
+print("\n=== after ===")
+print(f"vram_used={m1['vram_used_mb']}MB free={m1['vram_free_mb']}MB")
+print(f"{MODEL}: requests={q1['requests_total']} errors={q1['errors_total']} "
+      f"cache hits/misses={q1['prefix_cache_hits']}/{q1['prefix_cache_misses']} "
+      f"slots={q1['prefix_cache_slots_used']}/{q1['prefix_cache_slots_max']} "
+      f"host_cache={q1['prefix_cache_host_mb']}MB load_count={q1['load_count']} hot_swaps={m1['hot_swaps_total']}")
+
+_running = False
+time.sleep(1.2)
+used = [v[0] for v in vram]; clk = [v[1] for v in vram]; temp = [v[2] for v in vram]
+print(f"\n=== GPU sampling ({len(vram)} samples) ===")
+print(f"vram used: min={min(used)} max={max(used)} last={used[-1]} MiB")
+print(f"sm clock : min={min(clk)} max={max(clk)} MHz")
+print(f"temp     : min={min(temp)} max={max(temp)} C")
+print(f"decode tps across soak: min={min(times):.1f} max={max(times):.1f} median={statistics.median(times):.1f}")
+
+```
+
+### spec_split.py
+```python
+#!/usr/bin/env python3
+"""Split decode tok/s into its three factors: draft length x acceptance x pass time.
+
+For each workload it reports, per run:
+  drafts/step  = spec_drafted / spec_steps      (how many candidate tokens were proposed)
+  accept       = spec_accepted / spec_drafted   (how many of them survived exact match)
+  tok/step     = mtp_avg                        (what was actually emitted per verify pass)
+  pass_ms      = decode_ms / spec_steps         (cost of one pass)
+  smclk        = SM clock sampled right after the run (MHz)
+
+tok/s = tok_per_step * 1000 / pass_ms, so a tok/s regression is always one of:
+  fewer drafts proposed, lower acceptance, or a slower pass.
+
+Clock discipline: `nvidia-smi -lgc` is unavailable on this GeForce + WSL setup, so the GPU idles
+down to ~550 MHz and the first work after idle runs 4-5x slow. Every case is therefore preceded by
+a sustained warm-up that runs until the SM clock is within CLOCK_TARGET of max, and the clock is
+recorded in each row. A row measured below CLOCK_MIN is marked COLD and must not be compared.
+
+Usage: spec_split.py [-n RUNS] [--no-warmup]
+"""
+import argparse, hashlib, json, statistics, subprocess, time, urllib.request
+
+API = "http://127.0.0.1:8765/v1"
+CLOCK_TARGET = 2700      # keep warming until SM clock reaches this
+CLOCK_MIN = 2400         # rows below this are flagged COLD
+WARM_TOKENS = 320
+
+
+def gpu_clock():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        return int(out.splitlines()[0])
+    except Exception:
+        return 0
+
+
+def post(path, payload, timeout=900):
+    req = urllib.request.Request(API + path, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def warm_until(target=CLOCK_TARGET, budget_s=120):
+    t0 = time.time()
+    n = 0
+    while time.time() - t0 < budget_s:
+        c = gpu_clock()
+        if c >= target:
+            return c, n
+        n += 1
+        post("/chat/completions", {"model": "qwen3.8-27b",
+                                   "messages": [{"role": "user", "content": "Count slowly from 1 to 40."}],
+                                   "max_tokens": WARM_TOKENS, "temperature": 0.0,
+                                   "reasoning_effort": "none"})
+    return gpu_clock(), n
+
+
+def load_cases():
+    raw = {c["name"]: c for c in json.load(open("/opt/bench5090/yasakani_cases.json", encoding="utf-8"))}
+    cases = [("edit_code(copy)", raw["edit_code"]["messages"], raw["edit_code"]["max_new"])]
+    for name, path, mt in (("code_free", "prompts/code_refactor.txt", 900),
+                           ("natural", "prompts/natural.txt", 400)):
+        txt = open("/opt/bench5090/" + path, encoding="utf-8").read()
+        cases.append((name, [{"role": "user", "content": txt}], mt))
+    return cases
+
+
+def run(messages, max_new):
+    try:
+        post("/router/cache/clear", {})
+    except Exception:
+        pass
+    d = post("/chat/completions", {"model": "qwen3.8-27b", "messages": messages,
+                                   "max_tokens": max_new, "temperature": 0.0,
+                                   "reasoning_effort": "none"})
+    tm, u = d.get("timings", {}), d.get("usage", {})
+    steps = tm.get("spec_steps", 0)
+    drafted = tm.get("spec_drafted", 0)
+    accepted = tm.get("spec_accepted", 0)
+    content = (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    return {
+        "sha": hashlib.sha256(content.encode()).hexdigest()[:12],
+        "gen": u.get("completion_tokens", 0),
+        "prefill": tm.get("prefill_ms", 0.0),
+        "decode": tm.get("decode_ms", 0.0),
+        "tps": tm.get("decode_tps", 0.0),
+        "steps": steps,
+        "drafts_per_step": drafted / steps if steps else 0.0,
+        "accept": accepted / drafted if drafted else 0.0,
+        "tok_per_step": tm.get("mtp_avg", 0.0),
+        "pass_ms": tm.get("decode_ms", 0.0) / steps if steps else 0.0,
+        "smclk": gpu_clock(),
+    }
+
+
+HDR = (f"{'case':<18}{'gen':>6}{'steps':>7}{'draft/st':>10}{'accept':>9}"
+       f"{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'smclk':>7}{'sha':>14}  flag")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-n", type=int, default=3)
+    ap.add_argument("--no-warmup", action="store_true")
+    a = ap.parse_args()
+
+    cases = load_cases()
+    print(f"clock before warm-up: {gpu_clock()} MHz")
+    if not a.no_warmup:
+        c, n = warm_until()
+        print(f"warm-up: {n} request(s) -> {c} MHz")
+    print(HDR)
+    summary = {}
+    for name, messages, max_new in cases:
+        runs = []
+        for i in range(a.n + 1):  # first run is warm-up only
+            r = run(messages, max_new)
+            if i == 0:
+                continue
+            runs.append(r)
+            flag = "" if r["smclk"] >= CLOCK_MIN else "COLD"
+            print(f"{name if i == 1 else '':<18}{r['gen']:>6}{r['steps']:>7}"
+                  f"{r['drafts_per_step']:>10.2f}{r['accept']:>9.3f}{r['tok_per_step']:>8.2f}"
+                  f"{r['pass_ms']:>9.1f}{r['tps']:>9.1f}{r['smclk']:>7}{r['sha']:>14}  {flag}", flush=True)
+        summary[name] = {k: statistics.median(r[k] for r in runs)
+                         for k in ("drafts_per_step", "accept", "tok_per_step", "pass_ms", "tps")}
+        summary[name]["shas"] = {r["sha"] for r in runs}
+        summary[name]["cold"] = sum(1 for r in runs if r["smclk"] < CLOCK_MIN)
+
+    print("\n=== median of %d runs ===" % a.n)
+    print(f"{'case':<18}{'draft/st':>10}{'accept':>9}{'tok/st':>8}{'pass_ms':>9}{'tok/s':>9}{'sha':>14}")
+    for name, s in summary.items():
+        note = f"  [{s['cold']} COLD]" if s["cold"] else ""
+        print(f"{name:<18}{s['drafts_per_step']:>10.2f}{s['accept']:>9.3f}"
+              f"{s['tok_per_step']:>8.2f}{s['pass_ms']:>9.1f}{s['tps']:>9.1f}"
+              f"{','.join(sorted(s['shas'])):>14}{note}")
+
+
+if __name__ == "__main__":
+    main()
+
+```
+
+Task: in every module, add a `def _selftest() -> None:` at the end that asserts the module-level
+constants are sane. Return ONLY the complete modified files, in full, separated by headers.
+Keep every existing line byte-identical; do not reformat.
