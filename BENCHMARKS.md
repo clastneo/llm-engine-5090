@@ -1268,6 +1268,69 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 16384 -ngl 99 -fa auto \
 
 ---
 
+### 1.29 External harness cross-check: `vllm bench serve` on random tokens, and what the headline means
+
+The §1.27/§1.28 comparisons use this repo's `e2e.py` on copy tasks. To check that the numbers are
+not an artifact of that harness, the same three servers were measured with **vLLM's own
+`vllm bench serve`** (vLLM 0.30.0, the standard OpenAI-compatible load client) on a workload the
+copy path cannot exploit: random token IDs, 1,024 input / 256 output, `--num-prompts 4
+--request-rate 1 --max-concurrency 1 --num-warmups 2`, `--tokenizer /opt/models/qwen38-27b-nvfp4`
+(without a local tokenizer the client tries to fetch `qwen3.8-27b` from HF and 401s). GPU clocks
+2.94–3.0 GHz during all arms.
+
+| server | mean TTFT | mean TPOT | output tok/s | note |
+| :--- | ---: | ---: | ---: | :--- |
+| llm-engine-5090 | 175–206 ms | **9.9 ms** | **86–101** | random tokens: n-gram/MTP copy path never fires |
+| llama.cpp 0.9 (no spec) | 272–337 ms | **14.1 ms** | 63–71 | matches its own 13.7–14.0 ms/token |
+| vLLM 0.30 (MTP ×3) | 119–166 ms | **8.9–16.5 ms** | 61–97 | MTP acceptance collapses to 1.5–3.7 on random |
+
+**This is the context the headline needs.** On generic decode all three engines sit at **60–100
+tok/s**; the 1,146–1,250 tok/s in §1.27 is the **copy/edit path** (n-gram exact-match takeover),
+not generic generation. The engine's own workload table agrees: `natural` 120–132 tok/s,
+`code_free` 236–259, `edit_code/jsonl` ~1,200. Any cross-engine claim has to name the workload, or
+it is comparing three different things.
+
+It also explains the speculative results from the other direction: vLLM's MTP (4 tokens/pass) and
+llama.cpp's n-gram-simple (47 tokens/pass) both collapse here because there is nothing to match,
+while the copy cases are exactly where their width pays.
+
+A burst test shows the other end: 16 concurrent random requests to this engine (the default
+`--request-rate inf`) give 115.8 output tok/s aggregate and 11.6 s mean TTFT — one request is
+decoded at a time, so the queue, not the kernel, dominates. That is expected for a single-stream
+engine and is not what the copy numbers measure.
+
+**External harnesses, and what they are for** (status as of the Nov 2026 comparison):
+
+| tool | scope | use it for |
+| :--- | :--- | :--- |
+| `vllm bench serve` (installed here) | any OpenAI-compatible server | TTFT/TPOT/ITL percentiles, goodput, datasets, request-rate/ concurrency sweeps |
+| `vllm bench throughput` / `latency` | vLLM offline | engine-internal batch throughput and single-batch latency |
+| SGLang `python -m sglang.benchmark.serving` | SGLang, vLLM, TRT-LLM, OpenAI routes | head-to-head with one client, goodput per SLO |
+| GuideLLM (vLLM project) | any OpenAI server | SLO-driven saturation sweeps, HTML/CSV reports |
+| AIPerf (NVIDIA, GenAI-Perf successor) | Dynamo/Triton, traces | agentic/multi-turn trace replay, dashboards |
+| `inference-benchmarker` (Hugging Face) | Kubernetes/Slurm | Rust binary, preset workloads |
+| `llama-bench` / `llama-batched-bench` (installed) | llama.cpp only | model-internal pp/tg curves, not a server |
+| MLPerf Inference LoadGen | official | compliance-grade, heavy setup |
+
+GenAI-Perf is being phased out in favour of AIPerf and LLMPerf is archived; old dashboards built
+on either should be re-baselined on the same workload before comparing.
+
+Commands used (base URLs differ per host: Ubuntu distro IP for this engine, Windows host IP for
+llama.cpp, loopback for vLLM):
+
+```
+vllm bench serve --backend openai --base-url <url> --model qwen3.8-27b \
+  --tokenizer /opt/models/qwen38-27b-nvfp4 \
+  --dataset-name random --random-input-len 1024 --random-output-len 256 \
+  --num-prompts 4 --num-warmups 2 --request-rate 1 --max-concurrency 1 \
+  --metric-percentiles 50,99 --endpoint /v1/completions
+```
+
+Caveats: 4 prompts, one run per engine, random tokens (a decode-only stress, not a capacity
+test); vLLM's MTP acceptance varies run to run on random data, hence the 61–97 tok/s range.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:
