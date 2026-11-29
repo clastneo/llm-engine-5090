@@ -736,9 +736,12 @@ forces `embed_on_host` (router.zig: `r.embed_on_host or r.ctx > 131072`), which 
 shows 16.81 GiB there but 19.17 GiB in a CLI run with a small ctx — dropping ctx without also
 pinning `embed_host=1` gives back 2.4 GiB of that saving.
 
-`/opt/bench5090/restart_router_ctx.sh <ctx>` starts the router with an explicit route so ctx and
-`embed_host` are both pinned. Note `/v1/router/config {"ctx":N}` is accepted while a slot is live but
-answers `reloaded:false` — the slot has to be re-loaded for the new KV reservation to take effect.
+`LE5090_QWEN38_CTX=<n>` now tunes the built-in qwen3.8 route's ctx (default 262144, clamped to
+`4096..524288`), so the KV reservation can be trades against desktop headroom without touching the
+rest of the route. Do **not** reach for a hand-written `--route` instead: it replaces the built-in
+route table entirely, which drops the ablation (see (a2)) and every other model — the router comes up
+with `routes: 1` instead of 4. `/v1/router/config {"ctx":N}` is accepted while a slot is live but
+answers `reloaded:false`; the slot has to be re-loaded for the new reservation to take effect.
 
 ---
 

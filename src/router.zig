@@ -1341,13 +1341,22 @@ pub fn auto_discover_routes(cfg: *RouterConfig) void {
         cfg.route_count += 1;
     }
     if (file_exists("/opt/models/qwen38-27b-nvfp4/config.json") and cfg.route_count < max_routes) {
+        // KV for q4 is reserved for the whole ctx up front (~20 KiB/token, 6.18 GiB at 262144 vs
+        // 2.19 GiB at 65536), and on WSL2 it is shared with the Windows desktop. LE5090_QWEN38_CTX
+        // tunes the default without losing the rest of this route (a hand-written --route replaces
+        // the built-in table and drops both the ablation and every other model).
+        const qwen38_ctx: u32 = if (dual) 32768 else blk: {
+            const e = std.c.getenv("LE5090_QWEN38_CTX") orelse break :blk 262144;
+            const v = std.fmt.parseInt(u32, std.mem.span(e), 10) catch break :blk 262144;
+            break :blk @max(4096, @min(v, 524288));
+        };
         var r: RouteEntry = .{
             .id = "qwen3.8-27b",
             .model_dir = "/opt/models/qwen38-27b-nvfp4",
             .arch = .qwen38,
             .mode = .exact,
             .kv_format = .q4,
-            .ctx = if (dual) 32768 else 262144,
+            .ctx = qwen38_ctx,
             .effort = "medium",
             .temperature = 1.0,
             .mtp_k = 4,
