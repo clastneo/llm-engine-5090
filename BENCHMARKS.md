@@ -611,6 +611,11 @@ once per iteration — one 32 B global request instead of four 8 B ones. The per
 not change, so results stay bit-identical. Upper bound on the gain from the table: `~25 %` on the two
 45 MB shapes and `~0` on the rest, i.e. roughly `0.6–0.9 ms/pass ≈ +3 %`.
 
+> **Update — implemented and rejected; see §1.24(e).** Measured at engine level the staging is worth
+> ~0.5 % (inside noise), because the inline scale loads use `ld.global.nc` (L1-allocating) and the
+> four warps' 8 B requests at one sector share that L1 line instead of each pulling DRAM. The probe
+> number did not transfer. Do not retry this one.
+
 ---
 
 ### 1.24 Where the 1:1 decode pass actually goes — per-kernel CUPTI, and the bandwidth floor
@@ -776,6 +781,28 @@ rest of the route. Do **not** reach for a hand-written `--route` instead: it rep
 route table entirely, which drops the ablation (see (a2)) and every other model — the router comes up
 with `routes: 1` instead of 4. `/v1/router/config {"ctx":N}` is accepted while a slot is live but
 answers `reloaded:false`; the slot has to be re-loaded for the new reservation to take effect.
+
+**e) Rejected: staging the NVFP4 scale sector in shared memory.** §1.23 predicted `+3 %` from
+replacing the four 8 B requests per 32 B scale sector with one staged pass. Implemented in the shipped
+32-row kernel: `SCALE_TILE = 8` iterations staged per barrier into a double-buffered
+`uint16_t[2][32][128]` (16 KiB), so the pipeline costs `ceil(n_iter/8) + 1` barriers instead of one per
+iteration, with the per-warp k partition and the mma order untouched.
+
+* **Bit-identical**: `edit_code` `a4ac54f14c9f11ed`, `edit_jsonl` `53389e0aa10d55ed`, `exact 5/5`.
+* **Paired A/B** (3 pairs, separate binaries, clock-gated, 2 runs per arm): median pass ratio
+  `0.995` (`1.000 / 0.995 / 0.977`) — about `0.5 %`, i.e. inside the noise band, not the predicted `3 %`.
+* **CUPTI before/after**: `linear_nvfp4_tc_wide` `3.50 → 3.60 ms/pass`, but `linear_fp8_tc_wide`
+  `6.05 → 6.18` and `gate_up` `5.18 → 5.52` moved too although **neither kernel changed**, so the
+  profiler comparison carries `±5 %` and no kernel-level change is detectable.
+
+Why the isolated probe disagreed: the inline scale loads are `ld.global.nc`, which *allocates* in L1, so
+the four warps' 8 B requests at one 32 B sector hit the same L1 line rather than each pulling DRAM.
+Removing the inflation therefore saves issue slots, not bandwidth — and this kernel has issue slots to
+spare. This is rule ① from §3 again: a probe's `25 %` is not a transferable engine-level win.
+
+Reverted. The remaining NVFP4 gap (`725` vs the `~1,300 GB/s` the FP8 shapes reach) is **not** the
+scale request count, so the next place to look is what §1.23 already ruled in: the fixed per-block
+ramp/tail cost, which 4-bit weights make twice as visible as FP8 because they move half the bytes.
 
 ---
 
