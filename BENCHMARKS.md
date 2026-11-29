@@ -1077,9 +1077,23 @@ remaining ceiling (+64 % if it vanished)**, and it is spread thin: attention 4.0
 small-batch path 2.05, norm 0.3, launch/idle 3.07. That is why every single-lever attempt lands in the
 1-3 % band — there is no concentrated inefficiency left, only a long tail.
 
-Two of those tail items are still unexplained and cheap to look at: why the B=8 small-batch path runs
-~8 launches per pass during copy passes (2.05 ms, 8.6 %) and what the 3.07 ms of launch/idle (13 %)
-actually is.
+Two of those tail items turned out to be misreadings, and both are now closed:
+
+* **The B=8 small-batch path is not waste.** Shape logging plus a per-pass timeline
+  (`bench/pass_timeline.py`) shows no small-batch GEMMs at all inside a copy pass — the `<8>`
+  templates seen in an earlier profile belong to the **DFlash2 drafter**, which runs one 8-row forward
+  (7 drafts + 1) only when the n-gram copy path does *not* fire. Legitimate work on the draft path,
+  absent from the copy path.
+* **The 38 % idle was a single pass.** A first read of the last delimited pass showed one 14.38 ms gap
+  between `q38_set_pos` and `q38_embed_lookup`, which looked like a per-pass host stall. Measured per
+  pass instead: every other pass has 0.5–1.5 ms of idle (2–3 %), and the 14.38 ms belongs to the final
+  pass only (end-of-generation), i.e. a one-off, not a cost. Across a whole copy-path decode window the
+  engine is 66–73 % busy, so there *is* inter-pass host work (sync, acceptance, draft, H2D) of order
+  0.4 ms/token, but it is not 38 % of anything.
+
+With those closed, the honest state is: **the pass is ~95 % kernel time inside a pass, there is no
+concentrated waste, and the per-token cost is the kernels themselves** — 19 GB of weights plus
+attention/GDN that scale with the batch.
 
 ---
 
