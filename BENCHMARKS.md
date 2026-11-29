@@ -861,6 +861,11 @@ while `GQA_RATIO = 6` query heads share each KV head. So the KV tile is re-read 
 | throughput | 4,374 tok/s | **4,995 tok/s** | +14 % |
 | engine `prefill_ms` (same prompt) | 4,484.7 | 4,083.1 | −9.0 % |
 
+Those `prefill_ms` figures come from nsys-profiled CLI runs, which carry profiler overhead and do not
+load the ablation; they are valid as a like-for-like A/B but about 10 % pessimistic in absolute terms.
+Router-level truth for the same 19,287-token prompt with the ablation loaded: **3,724 ms
+(5,179 tok/s)**; an 8,389-token prompt gives 1,346 ms (6,232 tok/s).
+
 Paired A/B on the 8.4 K-token prompt (3 pairs, separate binaries, clock gated): prefill ratio `0.929`
 (`0.911 / 0.929 / 0.958`), i.e. **7.1 % faster**, with identical output hashes
 (`07a7fb8435f240ca`) — the per-row math is unchanged, only which block owns a row. Decode `pass_ms`
