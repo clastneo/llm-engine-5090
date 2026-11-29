@@ -763,7 +763,8 @@ scales = **~20 KiB per token of max_seq**. Measured `runtime_vram` at load:
 
 The delta reproduces as ~4.1 GiB (24.0 vs 28.1 GiB on a clean restart; 24.5 vs 29.2 GiB later the
 same day with more outside VRAM in use), and per (b) it is free — both settings emit the identical
-token stream and are not separable by throughput.
+token stream and are not separable by throughput. It is *not* the recommended production setting: see
+the 256 K note below.
 
 Resident total = weights arena 16.81 GiB + DFlash2 1.82 GiB + KV/runtime + ~2.6 GiB of CUDA context
 and workspaces. It does **not** grow with use: 16 heavy iterations added 296 MiB, a 20K-token prefill
@@ -775,9 +776,14 @@ forces `embed_on_host` (router.zig: `r.embed_on_host or r.ctx > 131072`), which 
 shows 16.81 GiB there but 19.17 GiB in a CLI run with a small ctx — dropping ctx without also
 pinning `embed_host=1` gives back 2.4 GiB of that saving.
 
-`LE5090_QWEN38_CTX=<n>` now tunes the built-in qwen3.8 route's ctx (default 262144, clamped to
-`4096..524288`), so the KV reservation can be trades against desktop headroom without touching the
-rest of the route. Do **not** reach for a hand-written `--route` instead: it replaces the built-in
+`LE5090_QWEN38_CTX=<n>` tunes the built-in qwen3.8 route's ctx (clamped to `4096..524288`), so the KV
+reservation can be traded against desktop headroom without touching the rest of the route. **The
+default stays 262144 on purpose: 256 K context is a product requirement.** At 262144 the 6.18 GiB KV
+reservation is therefore a *fixed* cost, and headroom has to come from unloading the model idle or not
+co-running GPU clients — not from lowering ctx. The knob exists for measurement runs and for anyone who
+can genuinely trade context for VRAM.
+
+Do **not** reach for a hand-written `--route` to change ctx: it replaces the built-in
 route table entirely, which drops the ablation (see (a2)) and every other model — the router comes up
 with `routes: 1` instead of 4. `/v1/router/config {"ctx":N}` is accepted while a slot is live but
 answers `reloaded:false`; the slot has to be re-loaded for the new reservation to take effect.
