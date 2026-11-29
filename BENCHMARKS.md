@@ -613,6 +613,75 @@ not change, so results stay bit-identical. Upper bound on the gain from the tabl
 
 ---
 
+### 1.24 Where the 1:1 decode pass actually goes — per-kernel CUPTI, and the bandwidth floor
+
+Two things had to be fixed before any further kernel work could be judged.
+
+**a) The decode pass was being measured on the wrong workload.** A 400-byte refactor prompt
+(`spec_split.py case=code_free`) drafts only `7.27` tokens per verify pass at `48 %` acceptance
+(`4.50 tok/step`, `240 tok/s`), because a short prompt gives the suffix/lookup copy decoder no
+4-gram to match. A realistic task — three modules (~8.4 K prompt tokens) with "return the complete
+modified files" — runs the copy path at full width: **`29.71` drafts/pass, `95.1 %` acceptance,
+`29.24 tok/step`, `1,254 tok/s`**. So the number that matters for code work is the copy regime, and
+small-prompt numbers overstate the difficulty by 5x. Both are tabulated because they exercise
+different kernels:
+
+| workload (median of 2, warm clocks) | drafts/pass | acceptance | tok/pass | pass | tok/s |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `edit_code`, 32-wide copy pass | 29.10 | 0.952 | 28.71 | 24.7 ms | 1,160 |
+| code edit, 8.4 K-token context | 29.71 | 0.951 | 29.24 | 23.3 ms | 1,254 |
+| open-ended, 400-byte prompt | 7.27 | 0.482 | 4.50 | 19.2 ms | 234 |
+| prose, 400-byte prompt | 7.00 | 0.160 | 2.12 | 18.2 ms | 116 |
+
+The pass cost is nearly independent of width (`~17.3 ms + 0.18 ms × B`): the pass re-reads every
+weight once no matter how many tokens are verified. Throughput is therefore
+`tok/pass ÷ pass` and the only useful knob is tokens per pass, not pass time.
+
+**b) Per-kernel accounting for the copy regime** (`nsys --cuda-graph-trace=node`, decode window
+delimited by the first `full_attn_decode_stage1`, passes = `gen / mtp_avg` = 23, B≈27):
+
+| ms/pass | kernel | notes |
+| ---: | :--- | :--- |
+| 6.05 | `linear_fp8_tc_wide_kernel<4>` | ~1,380 GB/s — at the achievable DRAM ceiling |
+| 5.18 | `fused_nvfp4_gate_up_swiglu_tc_wide_kernel<4>` | 997 GB/s |
+| 3.50 | `linear_nvfp4_tc_wide_kernel<4>` | 725 GB/s (§1.23) |
+| 2.91 | `q38_full_attn_decode_tc_kernel` | +0.95 stage1, +0.14 stage2 |
+| 1.13 | `q38_lm_head_nvfp4_wide_kernel<4>` | 577 GB/s |
+| 2.05 | B=8 draft path (`gate_up<8>`, `nvfp4_tc<8>`, `fp8_tc<8>`, bf16, GDN in-proj) | DFlash2 drafting |
+| 1.53 | GDN recurrent/conv/norm/in-proj | |
+| 0.32 | rmsnorm | |
+| **24.05** | **busy** (+3.07 ms launch/idle = 27.12 ms wall) | 89 % busy |
+
+The three large GEMM groups alone are 14.7 ms and move ~19 GB, i.e. ~1,290 GB/s aggregate —
+**~90 % of what this card sustains**. That is the decisive conclusion for this axis: **there is no
+large win left in the decode pass.** The remaining headroom is the two NVFP4 shapes plus `lm_head`,
+which is exactly the `+2–4 %` §1.23 predicted, and every one of those needs a paired measurement to
+certify because it sits at the noise floor.
+
+**c) Rejected: pushing the wide GEMV down to B=8.** `le5090_launch_linear_h` gates the 32-row
+weights-read-once kernels at `B > 8`, so free-form drafting (B=8) runs the per-batch-size
+`dispatch_linear_h_b<8>` family. Hypothesis: since the pass is bandwidth-bound, the wide kernel
+should serve B=8 at the same cost and the gate is an accident of history. Measured with the paired
+harness (3 alternating pairs, same binary, `LE5090_WIDE_MINB=2` vs default): wide is
+**12 % slower** at B=8 (`paired pass ratio 1.121, 1.128, 1.084`; tok/step unchanged, so the token
+stream is identical). The shipped gate is correct; the per-B templates win because the wide kernel
+wastes half its MMA work when B<TILES_B*8. Knob kept as `LE5090_WIDE_MINB` (default 9) so the
+question stays answerable without a second build.
+
+**Measurement protocol required from here on.** `nvidia-smi -lgc` is rejected on this GeForce + WSL
+("Unknown Error"), so the GPU idles at ~550 MHz and the first work after idle runs 4–5x slow; on top
+of that two outside GPU clients (Wallpaper Engine, ComfyUI) make single measurements wander by up to
+**2.6x**. The `±3 %` figure quoted in §3 was measured on a quiet box and is not reproducible now.
+Any `<= 5 %` claim must use alternating A/B/A/B arms with a router restart per arm and the median of
+per-pair ratios (`ab_wide.py`); three pairs reproduce to `±2 %`. Absolute numbers additionally need
+`spec_split.py`'s clock gate (warm up until SM clock `>= 2700 MHz`, flag rows measured below
+`2400 MHz`).
+
+`spec_steps / spec_drafted / spec_accepted / mtp_avg` are now returned in the HTTP `timings` object,
+which is what makes the draft-length / acceptance / pass-time split observable at all.
+
+---
+
 ### 1.11 Wave 19 (M5) — Tensor-Core Flash-Attention Prefill for Qwen3.8 Full-Attention Layers
 
 `nsys` kernel profiling of a 19.3K-token prefill identified the long-context bottleneck:

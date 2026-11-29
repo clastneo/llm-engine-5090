@@ -2389,12 +2389,26 @@ static void log_wide_shape(const char* who, int kind, int rows, int cols, int B)
     fprintf(stderr, "[shape] %s kind=%d rows=%d cols=%d B=%d\n", who, kind, rows, cols, B);
 }
 
+// Lower bound of the wide (32-row/block, weights-read-once) GEMV dispatch. The shipped value is 9:
+// B <= 8 uses the per-batch-size specialised TC kernels, B = 9..32 the wide ones. Setting
+// LE5090_WIDE_MINB=2 pushes the wide kernels down onto small batches, which is how "is the wide
+// kernel actually faster at B=8?" gets measured at engine level (bit-identity is checked by diffing
+// the generated token stream, since both families claim the same accumulation order).
+static int wide_min_b() {
+    static const int v = [] {
+        const char* e = getenv("LE5090_WIDE_MINB");
+        const int n = e ? atoi(e) : 9;
+        return (n >= 2 && n <= 32) ? n : 9;
+    }();
+    return v;
+}
+
 // --- Linear GEMV (B <= 32 Zero-Shuffle TC!) & cuBLAS Tensor Core Prefill GEMM (B > 32) ---
 void le5090_launch_linear_h(
     const llm5090::LinearWeight* w, const void* x_h, float* y, int32_t B, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const __half* xh = static_cast<const __half*>(x_h);
-    if (B > 8 && B <= 32) {
+    if (B >= wide_min_b() && B <= 32) {
         log_wide_shape("linear", static_cast<int>(w->kind), w->rows, w->cols, B);
         int grid_tc = (w->rows + 31) / 32;   // wide kernels cover 32 output rows per block
         if (w->kind == llm5090::WeightKind::NVFP4) {
@@ -2546,7 +2560,7 @@ void le5090_launch_fused_gate_up_swiglu(
         }
         return;
     }
-    if (B > 8 && B <= 32) {
+    if (B >= wide_min_b() && B <= 32) {
         int grid_wide = (w_gate->rows + 31) / 32;   // wide gate/up kernel: 32 rows per block
         log_wide_shape("gate_up", static_cast<int>(w_gate->kind), w_gate->rows, w_gate->cols, B);
         if (B <= llm5090::TC_WIDE_TILES2_MAX_B) {
