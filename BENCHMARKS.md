@@ -668,26 +668,44 @@ stream is identical). The shipped gate is correct; the per-B templates win becau
 wastes half its MMA work when B<TILES_B*8. Knob kept as `LE5090_WIDE_MINB` (default 9) so the
 question stays answerable without a second build.
 
-**Measurement protocol required from here on.** `nvidia-smi -lgc` is rejected on this GeForce + WSL
+**a2) The ablation is part of the shipped model — a bare `--route` silently benchmarks a different
+one.** The built-in `qwen3.8-27b` route auto-applies `qwen38-27b-ablation.safetensors` (a Fisher-LDA
+weight edit, logged as `ablation=FISHER_LDA`) whenever the file exists. A `--route` spec that does not
+carry `ablation=<path>` produces a route with an empty ablation path, i.e. ablation OFF, which changes
+the greedy stream just enough to fail the `exact` gate (`sim 0.999798`, `exact 0/5`) while costing
+almost nothing in speed. Symptom to recognise: `edit_code` hash `e938ba660ee3` instead of
+`a4ac54f14c9f`. `restart_router_ctx.sh` now forwards the path explicitly.
+
+**b) Reproducibility, corrected.** `nvidia-smi -lgc` is rejected on this GeForce + WSL
 ("Unknown Error"), so the GPU idles at ~550 MHz and the first work after idle runs 4–5x slow — a
 clock gate (warm up until SM clock `>= 2700 MHz`, flag rows measured below `2400 MHz`) is mandatory in
-any absolute-number run. On top of that, outside GPU clients make single measurements wander: with
-ComfyUI and Wallpaper Engine active, the same case measured `22.8 → 59.2 ms/pass` (2.6x) across runs
-of the same binary. The `±3 %` figure quoted in §3 was measured on a quiet box.
+any absolute-number run. Outside GPU clients are the other half: with ComfyUI and Wallpaper Engine
+active the same case measured `22.8 → 59.2 ms/pass` (2.6x) on the same binary. With those two idle,
+**three back-to-back repeats of one case reproduce to `±1 %`**, but a longer alternating run
+(`bench5.py`, 10 requests, two cases) still spreads over ~17 % from drift inside the run. So:
+short repeated bursts can judge a `>= 2 %` effect from 3 runs; anything finer, and any single-run A/B,
+still needs the alternating form (`ab_wide.py`).
 
-Once those two clients are idle the same suite reproduces to **`±1 %`** (three runs, all rows at
-`2955–2992 MHz`):
+Headline numbers with the ablation ON (`exact 5/5` both cases, clock gated):
 
-| case | draft/pass | acceptance | tok/pass | pass | tok/s | spread |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `edit_code`, 32-wide copy | 29.18 | 0.955 | 28.88 | 24.4 ms | 1,182 | 24.2–24.6 ms |
-| large-context code edit | 29.33 | 0.917 | 27.88 | 25.5 ms | 1,096 | 25.2–25.5 ms |
-| open-ended, 400-byte prompt | 8.23 | 0.445 | 4.67 | 18.8 ms | 248 | 18.8–18.9 ms |
-| prose, 400-byte prompt | 7.00 | 0.185 | 2.29 | 18.5 ms | 124 | 18.5–18.6 ms |
+| config | case | mean | median | min–max | prefill | exact |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| ctx=65,536 | `edit_code` | 1,148.8 | 1,117.5 | 1,065–1,247 | 882 ms | 5/5 |
+| ctx=65,536 | `edit_jsonl` | 1,203.6 | 1,237.0 | 1,094–1,293 | 549 ms | 5/5 |
+| ctx=262,144 | `edit_code` | 1,173.3 | 1,185.2 | 1,136–1,207 | 827 ms | 5/5 |
+| ctx=262,144 | `edit_jsonl` | 1,229.7 | 1,228.3 | 1,169–1,280 | 528 ms | 5/5 |
 
-So the arm count can drop to 3 for `>= 2 %` effects and drop to 1 run per arm for the pass-time
-regime, but a `<= 2 %` claim still wants the alternating A/B form. Absolute numbers additionally
-need the clock gate.
+Both ctx settings produce the identical token stream (`a4ac54f14c9f`, `exact` true), so the
+4 GiB of KV reclaimed below is free: the two configurations are not separable inside this spread.
+Draft-length / acceptance / pass-time decomposition (measured with ablation OFF, so the absolute
+tok/s differs slightly from the table above):
+
+| workload | drafts/pass | acceptance | tok/pass | pass | tok/s |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `edit_code`, 32-wide copy | 29.18 | 0.955 | 28.88 | 24.4 ms | 1,182 |
+| large-context code edit | 29.33 | 0.917 | 27.88 | 25.5 ms | 1,096 |
+| open-ended, 400-byte prompt | 8.23 | 0.445 | 4.67 | 18.8 ms | 248 |
+| prose, 400-byte prompt | 7.00 | 0.185 | 2.29 | 18.5 ms | 124 |
 
 `spec_steps / spec_drafted / spec_accepted / mtp_avg` are now returned in the HTTP `timings` object,
 which is what makes the draft-length / acceptance / pass-time split observable at all.
@@ -697,12 +715,16 @@ which is what makes the draft-length / acceptance / pass-time split observable a
 context actually used: 16 full-attention layers x K+V x 4 KV heads x (`head_dim/2` for q4) plus
 scales = **~20 KiB per token of max_seq**. Measured `runtime_vram` at load:
 
-| ctx | KV + runtime | resident total | free of 32.6 GB |
+| ctx | KV + runtime | resident total (fresh restart) | free of 32.6 GB |
 | ---: | ---: | ---: | ---: |
 | 32,768 | 1.53 GiB | — | — |
 | 65,536 | 2.19 GiB | 24.0 GiB | 8.4 GiB |
 | 131,072 | 3.58 GiB | — | — |
 | 262,144 | 6.18 GiB | 28.1 GiB | 4.4 GiB |
+
+The delta reproduces as ~4.1 GiB (24.0 vs 28.1 GiB on a clean restart; 24.5 vs 29.2 GiB later the
+same day with more outside VRAM in use), and per (b) it is free — both settings emit the identical
+token stream and are not separable by throughput.
 
 Resident total = weights arena 16.81 GiB + DFlash2 1.82 GiB + KV/runtime + ~2.6 GiB of CUDA context
 and workspaces. It does **not** grow with use: 16 heavy iterations added 296 MiB, a 20K-token prefill
