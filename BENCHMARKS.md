@@ -662,11 +662,16 @@ certify because it sits at the noise floor.
 weights-read-once kernels at `B > 8`, so free-form drafting (B=8) runs the per-batch-size
 `dispatch_linear_h_b<8>` family. Hypothesis: since the pass is bandwidth-bound, the wide kernel
 should serve B=8 at the same cost and the gate is an accident of history. Measured with the paired
-harness (3 alternating pairs, same binary, `LE5090_WIDE_MINB=2` vs default): wide is
-**12 % slower** at B=8 (`paired pass ratio 1.121, 1.128, 1.084`; tok/step unchanged, so the token
-stream is identical). The shipped gate is correct; the per-B templates win because the wide kernel
-wastes half its MMA work when B<TILES_B*8. Knob kept as `LE5090_WIDE_MINB` (default 9) so the
-question stays answerable without a second build.
+harness (3 alternating pairs, same binary, `LE5090_WIDE_MINB=2` vs default, **clock gated**): wide is
+**~3 % slower** at B=8 — paired pass ratios `1.093 / 1.031 / 1.022`, median `1.031`. Both arms emit
+the identical text hash `ee4dc72936ea6c06`, so the streams are bit-identical (matching tok/step counts
+do *not* prove that — the hash does). The shipped gate is correct; the per-B templates win because
+the wide kernel wastes half its MMA work when B < TILES_B*8. Knob kept as `LE5090_WIDE_MINB`
+(default 9) so the question stays answerable without a second build.
+
+An earlier run of this same comparison, made before the harness had a clock gate, read `12 %` slower
+(`1.121 / 1.128 / 1.084`). Same binary, same arms — the ratio itself depends on clock state, which is
+why the gate belongs in every harness and not only in the absolute-number ones.
 
 **a2) The ablation is part of the shipped model — a bare `--route` silently benchmarks a different
 one.** The built-in `qwen3.8-27b` route auto-applies `qwen38-27b-ablation.safetensors` (a Fisher-LDA
@@ -686,26 +691,55 @@ active the same case measured `22.8 → 59.2 ms/pass` (2.6x) on the same binary.
 short repeated bursts can judge a `>= 2 %` effect from 3 runs; anything finer, and any single-run A/B,
 still needs the alternating form (`ab_wide.py`).
 
-Headline numbers with the ablation ON (`exact 5/5` both cases, clock gated):
+Headline numbers with the ablation ON and the clock gate in place (both cases `exact 5/5`, one
+distinct output hash across all runs):
 
 | config | case | mean | median | min–max | prefill | exact |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| ctx=65,536 | `edit_code` | 1,148.8 | 1,117.5 | 1,065–1,247 | 882 ms | 5/5 |
-| ctx=65,536 | `edit_jsonl` | 1,203.6 | 1,237.0 | 1,094–1,293 | 549 ms | 5/5 |
-| ctx=262,144 | `edit_code` | 1,173.3 | 1,185.2 | 1,136–1,207 | 827 ms | 5/5 |
-| ctx=262,144 | `edit_jsonl` | 1,229.7 | 1,228.3 | 1,169–1,280 | 528 ms | 5/5 |
+| ctx=65,536 | `edit_code` | 1,163.9 | 1,165.8 | 1,140–1,178 | 786 ms | 5/5 |
+| ctx=65,536 | `edit_jsonl` | 1,188.3 | 1,187.6 | 1,184–1,195 | 508 ms | 5/5 |
+| ctx=262,144 | `edit_code` | 1,158.7 | 1,159.5 | 1,148–1,171 | 880 ms | 5/5 |
+| ctx=262,144 | `edit_jsonl` | 1,202.9 | 1,200.9 | 1,179–1,224 | 548 ms | 5/5 |
+
+The two ctx settings are indistinguishable here (as they must be — same stream, same bytes), and the
+spread inside each row is now 1–3 % instead of the 17 % the same table showed before `bench5.py`
+sampled the clock per run. Those older figures are superseded.
+
+Harness contracts (all in `/opt/bench5090`, each one carries its own guards in its docstring):
+
+| script | measures | guards |
+| :--- | :--- | :--- |
+| `bench5.py` | the headline `edit_code` / `edit_jsonl` tok/s, 5 alternating runs | clock gate + per-run clock, `TRUNC` at max_tokens, `sha_ok` vs `expected_sha`, retry |
+| `spec_split.py` | draft length / acceptance / pass time per workload | same gate, `TRUNC`, per-run output hash |
+| `ab_wide.py` | paired A/B of two arms differing only by env | alternating restarts, per-pair ratios keyed by pair index, clock gate, and a stream-hash Equality check |
+| `case_sha.py` | one case's text hash, for attributing a stream change | strip-normalised so `sim` cannot contradict `exact` |
+| `prof_sum.py` | per-kernel ms/pass from an nsys sqlite | needs `--cuda-graph-trace=node`, passes from `gen/mtp_avg` |
+
+Two fixture facts these scripts surface rather than hide: `expected` carries a trailing newline that
+no EOS-stopped generation emits, so the comparator must strip (a raw compare can never pass); and
+`edit_code`'s `expected_sha` (`2b186838b625ca18`) matches its recorded text under no natural
+encoding while `edit_jsonl`'s matches `sha256(text)[:16]`. It is therefore reported as `sha_ok 0/5`
+and deliberately **not** gated on — rewriting it to match observed output would turn an independent
+check into a tautology.
 
 Both ctx settings produce the identical token stream (`a4ac54f14c9f`, `exact` true), so the
 4 GiB of KV reclaimed below is free: the two configurations are not separable inside this spread.
-Draft-length / acceptance / pass-time decomposition (measured with ablation OFF, so the absolute
-tok/s differs slightly from the table above):
+Draft-length / acceptance / pass-time decomposition (shipped route, ablation ON, clock gated):
 
 | workload | drafts/pass | acceptance | tok/pass | pass | tok/s |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `edit_code`, 32-wide copy | 29.18 | 0.955 | 28.88 | 24.4 ms | 1,182 |
-| large-context code edit | 29.33 | 0.917 | 27.88 | 25.5 ms | 1,096 |
-| open-ended, 400-byte prompt | 8.23 | 0.445 | 4.67 | 18.8 ms | 248 |
-| prose, 400-byte prompt | 7.00 | 0.185 | 2.29 | 18.5 ms | 124 |
+| `edit_code`, 32-wide copy | 29.10 | 0.952 | 28.71 | 24.9 ms | 1,151 |
+| large-context code edit (truncation-bound, see note) | 29.30 | 0.923 | 28.05 | 26.4 ms | 1,064 |
+| open-ended, 400-byte prompt | 7.27 | 0.482 | 4.50 | 19.1 ms | 236 |
+| prose, 400-byte prompt | 7.00 | 0.160 | 2.12 | 19.3 ms | 110 |
+
+`code_ctx` asks for three complete modules back (~8 K output tokens) and is capped at 4,096, so it is
+always `TRUNC`; the pass decomposition is valid but the task never completes. That cap is deliberate —
+raising it would triple the run time for a number the copy regime already establishes.
+
+The per-kernel budget in (a)/(b) above was taken from a CLI run, which does not load the ablation
+(`ablation=OFF`), so its absolute tok/s is a little below the table here; the kernel *shapes* and
+therefore the bandwidth conclusions are unaffected.
 
 `spec_steps / spec_drafted / spec_accepted / mtp_avg` are now returned in the HTTP `timings` object,
 which is what makes the draft-length / acceptance / pass-time split observable at all.
