@@ -1461,6 +1461,20 @@ So the engine's generic decode at 154K is **13x slower than its own copy path** 
 3–12x slower than the other engines' generic decode. Its prefill is the slowest of the four at this
 length (1.39 K tok/s vs 1.76–3.39 K).
 
+**At the actual 248K operating point** (248,053 tokens, 128 output, cold):
+
+| engine | TTFT | prefill tok/s | decode | total |
+| :--- | ---: | ---: | ---: | ---: |
+| YASAKANI | 112.4 s | 2.21 K | **148.2** | 113.3 s |
+| llama.cpp 0.9 (q8 KV) | 199.0 s | 1.25 K | 38.2 | 202.3 s |
+| llm-engine-5090 | 260.1 s | 0.95 K | **10.5** | 272.2 s |
+| vLLM | — | — | — | cannot serve 248K (210K ceiling) |
+
+The shape is consistent: prefill falls 4–6 K (26K) → 1.39 K (154K) → 0.95 K tok/s (248K), and
+decode falls 65.6 → 14.7 → 10.5 tok/s. This engine is last on both axes at the length the 256K
+window is for.
+
+
 Three things follow:
 
 1. **"256K" is a capacity claim, not a speed claim.** At the length that uses the window, this
